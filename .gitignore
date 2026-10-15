@@ -1,0 +1,40 @@
+# Python
+.venv/
+env/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Pipeline runtime cache and build outputs
+cache/
+output/
+
+# Large media files (keep small test fixtures)
+input/*.mp4
+!input/episode_01_test.mp4
+input/uploads/*
+!input/uploads/.gitkeep
+
+# Frontend & Node
+node_modules/
+gui/frontend/dist/
+gui/frontend/node_modules/
+npm-debug.log*
+yarn-debug.log*
+
+# System & IDE
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+*.swo

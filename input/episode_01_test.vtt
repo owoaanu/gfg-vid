@@ -1,0 +1,37 @@
+WEBVTT
+
+1
+00:00:01.000 --> 00:00:05.500
+<v Alex Rivera>Hey everyone, let's wait maybe another minute or two for more attendees to filter in from the lobby.</v>
+
+2
+00:00:06.000 --> 00:00:09.800
+<v Alex Rivera>Can someone in the chat confirm you can hear my audio alright?</v>
+
+3
+00:00:10.500 --> 00:00:14.200
+<v Alex Rivera>Awesome, thank you. Let me share my screen now.</v>
+
+4
+00:00:15.000 --> 00:00:20.500
+<v Alex Rivera>Wait, ah... wrong window. Hold on, let me unshare and select the actual slide presentation.</v>
+
+5
+00:00:23.000 --> 00:00:28.000
+<v Alex Rivera>Okay, perfect. Welcome to Episode 1 of our Webinar Masterclass on Scalable System Architecture.</v>
+
+6
+00:00:28.500 --> 00:00:34.000
+<v Alex Rivera>My name is Alex Rivera, and I serve as Principal Infrastructure Architect here.</v>
+
+7
+00:00:35.000 --> 00:00:44.000
+<v Alex Rivera>Today we are examining high-throughput ingestion pipelines, decoupled microservices, and reliable queue buffering.</v>
+
+8
+00:00:45.000 --> 00:00:52.000
+<v Alex Rivera>Before we get to queues, oh by the way, did anyone watch the Champions League match yesterday? It was wild. Anyway...</v>
+
+9
+00:00:53.000 --> 00:01:00.000
+<v Alex Rivera>The first core pillar of distributed systems is idempotency in your event consumer workers.</v>

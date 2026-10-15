@@ -1,0 +1,10 @@
+google-genai>=0.1.1
+opentimelineio>=0.16.0
+webvtt-py>=0.4.6
+pydantic>=2.0.0
+cairosvg>=2.7.0
+python-dotenv>=1.0.0
+fastapi>=0.110.0
+uvicorn>=0.28.0
+pytest>=8.0.0
+python-multipart>=0.0.9
