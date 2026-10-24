@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/gfg-core",
+    "crates/gfg-cli",
+    # "crates/gfg-desktop", # Tauri GUI desktop application
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["GFG Development Team"]
+license = "MIT"

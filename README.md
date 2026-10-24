@@ -139,3 +139,10 @@ Rebuild Svelte frontend if modifying UI components:
 ```bash
 cd gui/frontend && npm run build
 ```
+
+---
+
+## Standalone Rust Desktop Port
+For the full architectural specification, crate topology, and migration roadmap for porting this pipeline to a standalone Rust desktop application (Tauri v2 + Svelte 5), see:
+- [Rust Porting Specification & Implementation Guide](file:///home/edsu-dev/Documents/dev/python/gfg_vid_pipeline/docs/RUST_PORT_GUIDE.md)
+
