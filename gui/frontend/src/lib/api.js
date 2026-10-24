@@ -1,212 +1,190 @@
-// Unified API Client for GFG Video Pipeline Studio
-// Bridges transparently between native Tauri v2 IPC and standard HTTP fetch
+// Native Tauri IPC Client for GFG Video Pipeline Studio
+// Zero dependency on legacy FastAPI routes - 100% native Rust integration
+
+export function getTauriInvoke() {
+  if (typeof window === 'undefined') return null;
+  if (window.__TAURI__?.core?.invoke) return window.__TAURI__.core.invoke;
+  if (window.__TAURI__?.invoke) return window.__TAURI__.invoke;
+  if (window.__TAURI_INTERNALS__?.invoke) return window.__TAURI_INTERNALS__.invoke;
+  return null;
+}
 
 export function isTauri() {
-  return typeof window !== 'undefined' && Boolean(window.__TAURI__?.core?.invoke);
+  return Boolean(getTauriInvoke());
 }
 
-export async function invokeTauri(cmd, args = {}) {
-  return window.__TAURI__.core.invoke(cmd, args);
+/**
+ * Log message directly to the terminal where `cargo run` is running
+ */
+export async function logToTerminal(level, message, context = null) {
+  const invoke = getTauriInvoke();
+  if (invoke) {
+    try {
+      await invoke('log_client', {
+        level: String(level || 'info'),
+        message: typeof message === 'object' ? JSON.stringify(message, null, 2) : String(message),
+        context: context ? String(context) : null,
+      });
+      return;
+    } catch (e) {
+      // Fallback to console if IPC fails
+      console.error('[TerminalLog IPC Failure]', e);
+    }
+  }
+  console.log(`[${level.toUpperCase()}] ${context ? `[${context}] ` : ''}${message}`);
 }
+
+/**
+ * Execute native Tauri IPC command with automated terminal error logging
+ */
+export async function invokeTauri(cmd, args = {}) {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    const errorMsg = `Tauri IPC not detected! Cannot invoke command: ${cmd}`;
+    console.error(errorMsg);
+    throw new Error(errorMsg);
+  }
+
+  try {
+    return await invoke(cmd, args);
+  } catch (err) {
+    const errMsg = typeof err === 'string' ? err : (err?.message || JSON.stringify(err));
+    await logToTerminal('ERROR', `Command '${cmd}' failed: ${errMsg}`, 'TAURI_IPC');
+    throw new Error(errMsg);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Native API Methods
+// ---------------------------------------------------------------------------
 
 export async function listEpisodes() {
-  if (isTauri()) {
-    const list = await invokeTauri('list_episodes');
-    return { episodes: list };
-  }
-  const res = await fetch('/api/episodes');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  await logToTerminal('INFO', 'Listing episodes from state storage', 'EPISODES');
+  const list = await invokeTauri('list_episodes');
+  return { episodes: list };
 }
 
 export async function getSession(episodeId) {
-  if (isTauri()) {
-    return invokeTauri('get_session', { episodeId: Number(episodeId) });
-  }
-  const res = await fetch(`/api/session?episode_id=${episodeId}`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  await logToTerminal('INFO', `Loading session for episode #${episodeId}`, 'SESSION');
+  return invokeTauri('get_session', { episodeId: Number(episodeId) });
 }
 
 export async function listInputFiles() {
-  if (isTauri()) {
-    return invokeTauri('list_input_files');
-  }
-  const res = await fetch('/api/files');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  return invokeTauri('list_input_files');
 }
 
 export async function uploadFile(file) {
-  if (isTauri()) {
+  await logToTerminal('INFO', `Reading and transferring file: ${file.name} (${file.size} bytes)`, 'UPLOAD');
+  
+  try {
     const arrayBuffer = await file.arrayBuffer();
     const data = Array.from(new Uint8Array(arrayBuffer));
-    return invokeTauri('save_uploaded_file', {
+    
+    const result = await invokeTauri('save_uploaded_file', {
       filename: file.name,
       data
     });
+    
+    await logToTerminal('INFO', `File saved natively at: ${result.filepath}`, 'UPLOAD');
+    return result;
+  } catch (err) {
+    await logToTerminal('ERROR', `Failed transferring file ${file.name}: ${err.message || err}`, 'UPLOAD');
+    throw err;
   }
-
-  const formData = new FormData();
-  formData.append('file', file);
-  const res = await fetch('/api/upload', {
-    method: 'POST',
-    body: formData
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Upload failed with HTTP ${res.status}`);
-  }
-  return res.json();
 }
 
 export async function ingestEpisode(payload) {
-  if (isTauri()) {
-    return invokeTauri('ingest_episode', { payload });
-  }
-  const res = await fetch('/api/ingest', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Ingestion failed with HTTP ${res.status}`);
-  }
-  return res.json();
+  await logToTerminal('INFO', `Starting ingestion for Episode #${payload.episode_id} ("${payload.title}")`, 'INGEST');
+  return invokeTauri('ingest_episode', { payload });
 }
 
 export async function toggleCut(episodeId, cutId, approved) {
-  if (isTauri()) {
-    const res = await invokeTauri('toggle_cut', {
-      episodeId: Number(episodeId),
-      cutId: Number(cutId),
-      approved
-    });
-    return { approved: res };
-  }
-  const res = await fetch(`/api/cuts/toggle?episode_id=${episodeId}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cut_id: cutId, approved })
+  const res = await invokeTauri('toggle_cut', {
+    episodeId: Number(episodeId),
+    cutId: Number(cutId),
+    approved
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  return { approved: res };
 }
 
 export async function bulkToggle(episodeId, category, approved) {
-  if (isTauri()) {
-    await invokeTauri('bulk_toggle', {
-      episodeId: Number(episodeId),
-      category: category ? category.toUpperCase() : null,
-      approved
-    });
-    return { status: 'success' };
-  }
-  const res = await fetch(`/api/cuts/bulk?episode_id=${episodeId}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ category, approved })
+  await invokeTauri('bulk_toggle', {
+    episodeId: Number(episodeId),
+    category: category ? category.toUpperCase() : null,
+    approved
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  return { status: 'success' };
 }
 
 export async function addCustomCut(episodeId, cutData) {
-  if (isTauri()) {
-    return invokeTauri('add_custom_cut', {
-      episodeId: Number(episodeId),
-      startSec: cutData.start_sec,
-      endSec: cutData.end_sec,
-      reason: cutData.reason,
-      transcriptSnippet: cutData.transcript_snippet,
-      approved: cutData.approved
-    });
-  }
-  const res = await fetch(`/api/cuts/add?episode_id=${episodeId}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(cutData)
+  return invokeTauri('add_custom_cut', {
+    episodeId: Number(episodeId),
+    startSec: cutData.start_sec,
+    endSec: cutData.end_sec,
+    reason: cutData.reason,
+    transcriptSnippet: cutData.transcript_snippet,
+    approved: cutData.approved
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
 }
 
 export async function deleteCut(episodeId, cutId) {
-  if (isTauri()) {
-    await invokeTauri('delete_cut', {
-      episodeId: Number(episodeId),
-      cutId: Number(cutId)
-    });
-    return { status: 'success' };
-  }
-  const res = await fetch(`/api/cuts/delete?episode_id=${episodeId}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cut_id: cutId })
+  await invokeTauri('delete_cut', {
+    episodeId: Number(episodeId),
+    cutId: Number(cutId)
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  return { status: 'success' };
 }
 
 export async function updateSettings(episodeId, paddingSec, skipAssets) {
-  if (isTauri()) {
-    const metrics = await invokeTauri('update_settings', {
-      episodeId: Number(episodeId),
-      paddingSec,
-      skipAssets
-    });
-    return { status: 'success', metrics };
-  }
-  const res = await fetch(`/api/settings?episode_id=${episodeId}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ padding_sec: paddingSec, skip_assets: skipAssets })
+  const metrics = await invokeTauri('update_settings', {
+    episodeId: Number(episodeId),
+    paddingSec,
+    skipAssets
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  return { status: 'success', metrics };
 }
 
 export async function finalizeProject(episodeId, format, bundleMode, fps) {
-  if (isTauri()) {
-    return invokeTauri('finalize_project', {
-      episodeId: Number(episodeId),
-      format,
-      bundleMode,
-      fps: fps ? Number(fps) : null
-    });
-  }
-  let url = `/api/finalize?episode_id=${episodeId}`;
-  if (format) url += `&format=${format}`;
-  if (bundleMode) url += `&bundle_mode=${bundleMode}`;
-  if (fps) url += `&fps=${fps}`;
-  const res = await fetch(url, { method: 'POST' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  await logToTerminal('INFO', `Finalizing project for episode #${episodeId} (format: ${format}, bundle: ${bundleMode})`, 'FINALIZE');
+  return invokeTauri('finalize_project', {
+    episodeId: Number(episodeId),
+    format,
+    bundleMode,
+    fps: fps ? Number(fps) : null
+  });
 }
 
 export async function renderMp4(episodeId, quality) {
-  if (isTauri()) {
-    const path = await invokeTauri('render_mp4', {
-      episodeId: Number(episodeId),
-      quality
-    });
-    return { status: 'success', output_path: path };
-  }
-  const res = await fetch(`/api/render?episode_id=${episodeId}&quality=${quality}`, {
-    method: 'POST'
+  await logToTerminal('INFO', `Starting native FFmpeg render for episode #${episodeId} (quality: ${quality})`, 'RENDER');
+  const path = await invokeTauri('render_mp4', {
+    episodeId: Number(episodeId),
+    quality
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  return { status: 'success', output_path: path };
 }
 
 export function getVideoStreamUrl(episodeId, mediaPath) {
-  if (isTauri() && mediaPath && window.__TAURI__?.core?.convertFileSrc) {
-    try {
-      return window.__TAURI__.core.convertFileSrc(mediaPath);
-    } catch {
-      return `/api/video/stream/${episodeId}`;
+  if (!mediaPath) return '';
+  
+  // Tauri convertFileSrc resolver
+  if (typeof window !== 'undefined') {
+    if (window.__TAURI__?.core?.convertFileSrc) {
+      try {
+        return window.__TAURI__.core.convertFileSrc(mediaPath);
+      } catch (e) {
+        console.warn('convertFileSrc failed, falling back to asset URL:', e);
+      }
+    }
+    if (window.__TAURI_INTERNALS__?.convertFileSrc) {
+      try {
+        return window.__TAURI_INTERNALS__.convertFileSrc(mediaPath);
+      } catch (e) {
+        console.warn('internal convertFileSrc failed:', e);
+      }
     }
   }
-  return `/api/video/stream/${episodeId}`;
+
+  // Fallback to asset protocol directly
+  const cleanPath = mediaPath.startsWith('/') ? mediaPath : `/${mediaPath}`;
+  return `asset://localhost${cleanPath}`;
 }

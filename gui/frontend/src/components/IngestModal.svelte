@@ -112,11 +112,7 @@
         }
       }
     } catch (err) {
-      if (err.message && (err.message.includes('Failed to fetch') || err.name === 'TypeError')) {
-        errorMsg = 'Cannot connect to backend server. Please verify that the pipeline studio is running.';
-      } else {
-        errorMsg = `Failed to upload ${type}: ${err.message}`;
-      }
+      errorMsg = `Failed to process ${type}: ${err.message || err}`;
     } finally {
       if (type === 'video') isUploadingVideo = false;
       else isUploadingVtt = false;

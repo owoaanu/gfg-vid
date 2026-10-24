@@ -1,1 +1,1 @@
-{}
+{"default-capability":{"identifier":"default-capability","description":"Default permissions for GFG Studio window","local":true,"windows":["main"],"permissions":["core:default"]}}

@@ -639,3 +639,20 @@ pub async fn ingest_episode(payload: IngestPayload) -> Result<SessionResponse, S
         media_path,
     })
 }
+
+#[tauri::command]
+pub fn log_client(level: String, message: String, context: Option<String>) {
+    let tag = match level.to_uppercase().as_str() {
+        "ERROR" => "\x1b[1;31m[FRONTEND ERROR]\x1b[0m",
+        "WARN" => "\x1b[1;33m[FRONTEND WARN]\x1b[0m",
+        "DEBUG" => "\x1b[1;35m[FRONTEND DEBUG]\x1b[0m",
+        _ => "\x1b[1;36m[FRONTEND INFO]\x1b[0m",
+    };
+
+    if let Some(ctx) = context {
+        eprintln!("{} [{}] {}", tag, ctx, message);
+    } else {
+        eprintln!("{} {}", tag, message);
+    }
+}
+
