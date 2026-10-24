@@ -37,13 +37,12 @@
 
   onMount(async () => {
     await fetchEpisodesList();
-    // Automatically load the latest active uploaded session
-    const episodesWithState = episodesList.filter(e => e.has_state);
-    if (episodesWithState.length > 0) {
-      const latestEp = episodesWithState[episodesWithState.length - 1];
+    if (episodesList && episodesList.length > 0) {
+      const latestEp = episodesList[episodesList.length - 1];
       await loadSession(latestEp.episode_id);
     } else {
-      await loadSession(currentEpisodeId);
+      isIngestOpen = true;
+      isLoading = false;
     }
   });
 
@@ -57,12 +56,18 @@
   }
 
   async function loadSession(epId) {
+    const validId = Number(epId);
+    if (isNaN(validId) || validId <= 0) {
+      console.warn(`Invalid episode ID '${epId}' passed to loadSession`);
+      return;
+    }
+
     isLoading = true;
-    currentEpisodeId = epId;
+    currentEpisodeId = validId;
     try {
-      sessionData = await getSession(epId);
+      sessionData = await getSession(validId);
     } catch (err) {
-      console.warn('No session exists, opening ingestion:', err);
+      console.warn(`No session exists for Episode #${validId}:`, err);
       isIngestOpen = true;
       sessionData = null;
     } finally {
@@ -170,7 +175,13 @@
 
   async function handleIngestSuccess(res) {
     await fetchEpisodesList();
-    await loadSession(res.episode_id);
+    const epId = res?.state?.episode_id ?? res?.episode_id ?? currentEpisodeId;
+    if (res?.state) {
+      sessionData = res;
+      currentEpisodeId = epId;
+    } else if (epId) {
+      await loadSession(epId);
+    }
   }
 
   async function handleFinalizeSuccess(res) {

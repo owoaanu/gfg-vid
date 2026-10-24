@@ -31,7 +31,14 @@
   }
 
   export function play() {
-    if (videoEl) videoEl.play();
+    if (videoEl) {
+      const p = videoEl.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          // Autoplay or pause interruption
+        });
+      }
+    }
   }
 
   export function pause() {
@@ -41,9 +48,9 @@
   function togglePlay() {
     if (!videoEl) return;
     if (videoEl.paused) {
-      videoEl.play();
+      play();
     } else {
-      videoEl.pause();
+      pause();
     }
   }
 

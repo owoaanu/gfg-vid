@@ -65,8 +65,12 @@ export async function listEpisodes() {
 }
 
 export async function getSession(episodeId) {
-  await logToTerminal('INFO', `Loading session for episode #${episodeId}`, 'SESSION');
-  return invokeTauri('get_session', { episodeId: Number(episodeId) });
+  const id = Number(episodeId);
+  if (isNaN(id) || id <= 0) {
+    throw new Error(`Invalid episode ID: ${episodeId}`);
+  }
+  await logToTerminal('INFO', `Loading session for episode #${id}`, 'SESSION');
+  return invokeTauri('get_session', { episodeId: id });
 }
 
 export async function listInputFiles() {
