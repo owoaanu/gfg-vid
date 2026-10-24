@@ -1,0 +1,169 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum CutCategory {
+    Technical,
+    Semantic,
+    Custom,
+}
+
+impl std::fmt::Display for CutCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CutCategory::Technical => write!(f, "TECHNICAL"),
+            CutCategory::Semantic => write!(f, "SEMANTIC"),
+            CutCategory::Custom => write!(f, "CUSTOM"),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_speaker_duration() -> f64 {
+    6.0
+}
+
+fn default_series() -> String {
+    "Webinar Series".to_string()
+}
+
+fn default_output_dir() -> String {
+    "output".to_string()
+}
+
+fn default_padding() -> f64 {
+    0.25
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CutSegment {
+    pub id: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+    pub category: CutCategory,
+    pub reason: String,
+    #[serde(default)]
+    pub transcript_snippet: String,
+    #[serde(default = "default_true")]
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct YouTubeChapter {
+    pub time_str: String,
+    pub seconds: f64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpeakerIntro {
+    pub speaker_name: String,
+    #[serde(default)]
+    pub speaker_title: String,
+    pub timestamp_sec: f64,
+    #[serde(default = "default_speaker_duration")]
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct EditorialAnalysis {
+    #[serde(default)]
+    pub cuts: Vec<CutSegment>,
+    #[serde(default)]
+    pub chapters: Vec<YouTubeChapter>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub speakers: Vec<SpeakerIntro>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EpisodeConfig {
+    pub episode_id: usize,
+    pub title: String,
+    #[serde(default = "default_series")]
+    pub series_name: String,
+    #[serde(default)]
+    pub primary_speaker: String,
+    #[serde(default)]
+    pub primary_speaker_title: String,
+    pub video_file: String,
+    pub vtt_file: String,
+    #[serde(default = "default_output_dir")]
+    pub output_dir: String,
+    #[serde(default = "default_padding")]
+    pub default_padding_sec: f64,
+    #[serde(default)]
+    pub skip_asset_generation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SeriesConfig {
+    #[serde(default = "default_series")]
+    pub series_name: String,
+    #[serde(default = "default_template_svg")]
+    pub default_template_svg: String,
+    #[serde(default)]
+    pub episodes: Vec<EpisodeConfig>,
+}
+
+fn default_template_svg() -> String {
+    "templates/lower_third_template.svg".to_string()
+}
+
+impl Default for SeriesConfig {
+    fn default() -> Self {
+        Self {
+            series_name: default_series(),
+            default_template_svg: default_template_svg(),
+            episodes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EpisodeReviewState {
+    pub episode_id: usize,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_series")]
+    pub series_name: String,
+    pub video_file: String,
+    pub vtt_file: String,
+    pub total_duration_sec: f64,
+    #[serde(default = "default_padding")]
+    pub padding_sec: f64,
+    #[serde(default)]
+    pub skip_asset_generation: bool,
+    #[serde(default)]
+    pub cuts: Vec<CutSegment>,
+    #[serde(default)]
+    pub chapters: Vec<YouTubeChapter>,
+    #[serde(default)]
+    pub speakers: Vec<SpeakerIntro>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub is_finalized: bool,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReviewMetrics {
+    pub total_duration_sec: f64,
+    pub effective_cut_sec: f64,
+    pub final_duration_sec: f64,
+    pub total_cuts: usize,
+    pub approved_cuts: usize,
+    pub technical_cuts: usize,
+    pub semantic_cuts: usize,
+    pub custom_cuts: usize,
+    pub padding_sec: f64,
+    pub skip_asset_generation: bool,
+    pub is_finalized: bool,
+}

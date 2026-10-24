@@ -1,0 +1,17 @@
+pub mod assets;
+pub mod audio;
+pub mod config;
+pub mod gemini;
+pub mod models;
+pub mod packager;
+pub mod render;
+pub mod state;
+pub mod timeline;
+pub mod vtt;
+
+pub use models::*;
+pub use vtt::NormalizedCue;
+
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
