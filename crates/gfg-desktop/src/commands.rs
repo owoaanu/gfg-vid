@@ -4,13 +4,18 @@ use std::path::{Path, PathBuf};
 
 use gfg_core::assets::AssetGenerator;
 use gfg_core::config::ConfigManager;
+use gfg_core::gemini::GeminiAnalyzer;
 use gfg_core::models::{
     CutCategory, CutSegment, EpisodeReviewState, ReviewMetrics, SeriesConfig, SpeakerIntro,
+    YouTubeChapter,
 };
 use gfg_core::packager::ProjectPackager;
 use gfg_core::render::FFmpegRenderer;
 use gfg_core::state::StateStore;
-use gfg_core::vtt::seconds_to_timestamp;
+use gfg_core::vtt::{
+    detect_mechanical_cuts, generate_editorial_transcript_text, parse_vtt_file,
+    seconds_to_timestamp,
+};
 
 #[derive(Serialize)]
 pub struct SessionResponse {
@@ -400,4 +405,237 @@ pub async fn render_mp4(episode_id: usize, quality: Option<String>) -> Result<St
         .map_err(|e| e.to_string())?;
 
     Ok(rendered.to_string_lossy().to_string())
+}
+
+#[derive(Serialize)]
+pub struct UploadResponse {
+    pub status: String,
+    pub filename: String,
+    pub filepath: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Serialize)]
+pub struct FilesResponse {
+    pub videos: Vec<String>,
+    pub transcripts: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct IngestPayload {
+    pub vtt_file: String,
+    pub video_file: String,
+    pub episode_id: usize,
+    pub title: String,
+    pub series_name: Option<String>,
+    pub primary_speaker: Option<String>,
+    pub primary_speaker_title: Option<String>,
+    pub editorial_mode: Option<String>,
+    pub min_silence_sec: Option<f64>,
+}
+
+#[tauri::command]
+pub fn save_uploaded_file(filename: String, data: Vec<u8>) -> Result<UploadResponse, String> {
+    let uploads_dir = Path::new("input").join("uploads");
+    fs::create_dir_all(&uploads_dir).map_err(|e| e.to_string())?;
+
+    let safe_filename = Path::new(&filename)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| "uploaded_file".to_string());
+
+    let target_path = uploads_dir.join(&safe_filename);
+    fs::write(&target_path, &data).map_err(|e| e.to_string())?;
+
+    let size_bytes = fs::metadata(&target_path)
+        .map(|m| m.len())
+        .unwrap_or(data.len() as u64);
+
+    Ok(UploadResponse {
+        status: "success".to_string(),
+        filename: safe_filename,
+        filepath: target_path.to_string_lossy().to_string(),
+        size_bytes,
+    })
+}
+
+#[tauri::command]
+pub fn list_input_files() -> Result<FilesResponse, String> {
+    let mut videos = Vec::new();
+    let mut transcripts = Vec::new();
+
+    let dirs = [Path::new("input"), Path::new("input/uploads")];
+    for d in &dirs {
+        if let Ok(entries) = fs::read_dir(d) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if path.is_file() {
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let path_str = path.to_string_lossy().to_string();
+                    if matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm") {
+                        if !videos.contains(&path_str) {
+                            videos.push(path_str);
+                        }
+                    } else if ext == "vtt" && !transcripts.contains(&path_str) {
+                        transcripts.push(path_str);
+                    }
+                }
+            }
+        }
+    }
+
+    videos.sort();
+    transcripts.sort();
+
+    Ok(FilesResponse {
+        videos,
+        transcripts,
+    })
+}
+
+#[tauri::command]
+pub async fn ingest_episode(payload: IngestPayload) -> Result<SessionResponse, String> {
+    // 0. Resolve VTT path
+    let vtt_path = {
+        let p = PathBuf::from(&payload.vtt_file);
+        if p.exists() {
+            p
+        } else if Path::new("input").join(&payload.vtt_file).exists() {
+            Path::new("input").join(&payload.vtt_file)
+        } else if Path::new("input/uploads").join(&payload.vtt_file).exists() {
+            Path::new("input/uploads").join(&payload.vtt_file)
+        } else {
+            return Err(format!("VTT file not found: {}", payload.vtt_file));
+        }
+    };
+
+    // Resolve Video path
+    let video_path = {
+        let p = PathBuf::from(&payload.video_file);
+        if p.exists() {
+            p
+        } else if Path::new("input").join(&payload.video_file).exists() {
+            Path::new("input").join(&payload.video_file)
+        } else if Path::new("input/uploads").join(&payload.video_file).exists() {
+            Path::new("input/uploads").join(&payload.video_file)
+        } else {
+            return Err(format!("Video file not found: {}", payload.video_file));
+        }
+    };
+
+    // 1. Parse VTT
+    let cues = parse_vtt_file(&vtt_path).map_err(|e| format!("Failed to parse WebVTT: {}", e))?;
+    if cues.is_empty() {
+        return Err("No cues found in WebVTT transcript".to_string());
+    }
+
+    let total_duration = cues.last().map(|c| c.end_sec).unwrap_or(0.0);
+    let min_silence = payload.min_silence_sec.unwrap_or(1.5);
+
+    // 2. Extract Mechanical Cuts
+    let mut cuts = detect_mechanical_cuts(&cues, min_silence, true);
+
+    // 3. Optional Gemini AI Analysis
+    let analyzer = GeminiAnalyzer::default();
+    let mut chapters = Vec::new();
+    let mut speakers = Vec::new();
+    let ed_mode = payload
+        .editorial_mode
+        .unwrap_or_else(|| "descript_aggressive".to_string());
+    let series_name = payload
+        .series_name
+        .clone()
+        .unwrap_or_else(|| "Webinar Series".to_string());
+
+    if analyzer.api_key.is_some() {
+        let transcript = generate_editorial_transcript_text(&cues, true);
+        if let Ok(analysis) = analyzer
+            .analyze_transcript(
+                payload.episode_id,
+                &transcript,
+                &series_name,
+                &payload.title,
+                &ed_mode,
+                Some(&cuts),
+                false,
+            )
+            .await
+        {
+            // Merge semantic cuts
+            for sem_cut in analysis.cuts {
+                cuts.push(sem_cut);
+            }
+            chapters = analysis.chapters;
+            speakers = analysis.speakers;
+        }
+    }
+
+    // Fallbacks if empty
+    if chapters.is_empty() {
+        chapters.push(YouTubeChapter {
+            time_str: "00:00:00".to_string(),
+            seconds: 0.0,
+            title: "Introduction".to_string(),
+        });
+    }
+
+    if speakers.is_empty() {
+        if let Some(name) = payload.primary_speaker {
+            if !name.trim().is_empty() {
+                speakers.push(SpeakerIntro {
+                    speaker_name: name,
+                    speaker_title: payload.primary_speaker_title.unwrap_or_default(),
+                    timestamp_sec: 15.0,
+                    duration_sec: 6.0,
+                });
+            }
+        }
+    }
+
+    // Sort cuts chronologically
+    cuts.sort_by(|a, b| {
+        a.start_sec
+            .partial_cmp(&b.start_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (idx, c) in cuts.iter_mut().enumerate() {
+        c.id = idx + 1;
+    }
+
+    // 4. Create and Save EpisodeReviewState
+    let mut state = EpisodeReviewState {
+        episode_id: payload.episode_id,
+        title: payload.title,
+        series_name,
+        video_file: video_path.to_string_lossy().to_string(),
+        vtt_file: vtt_path.to_string_lossy().to_string(),
+        total_duration_sec: total_duration,
+        padding_sec: 0.25,
+        skip_asset_generation: false,
+        cuts,
+        chapters,
+        speakers,
+        summary: String::new(),
+        is_finalized: false,
+        updated_at: String::new(),
+    };
+
+    let store = StateStore::default();
+    store.save_state(&mut state).map_err(|e| e.to_string())?;
+
+    let metrics = store.calculate_metrics(&state);
+    let config_mgr = ConfigManager::default();
+    let series_config = config_mgr.load_series_config().unwrap_or_default();
+    let media_path = resolve_media(&state.video_file).to_string_lossy().to_string();
+
+    Ok(SessionResponse {
+        state,
+        metrics,
+        series_config,
+        media_path,
+    })
 }

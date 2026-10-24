@@ -1,8 +1,10 @@
 <script>
   import { onMount } from 'svelte';
   import { formatTimecode, formatDuration } from '../lib/utils.js';
+  import { getVideoStreamUrl } from '../lib/api.js';
 
   export let episodeId = 1;
+  export let mediaPath = '';
   export let cuts = [];
   export let paddingSec = 0.25;
   export let currentTime = 0;
@@ -20,7 +22,7 @@
   let skipToastText = '';
   let skipToastTimer = null;
 
-  $: streamUrl = `/api/video/stream/${episodeId}`;
+  $: streamUrl = getVideoStreamUrl(episodeId, mediaPath);
 
   export function seek(timeSec) {
     if (videoEl) {

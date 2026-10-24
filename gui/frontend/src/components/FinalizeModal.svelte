@@ -1,4 +1,6 @@
 <script>
+  import { finalizeProject } from '../lib/api.js';
+
   export let isOpen = false;
   export let episodeId = 1;
   export let onClose = () => {};
@@ -37,14 +39,7 @@
     errorMsg = '';
 
     try {
-      const url = `/api/finalize?episode_id=${episodeId}&punch_in=${punchIn}&format=${format}&bundle=${createBundle}&bundle_mode=${bundleMode}`;
-      const res = await fetch(url, { method: 'POST' });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || 'Finalization failed');
-      }
-
-      resultData = await res.json();
+      resultData = await finalizeProject(episodeId, format, bundleMode, 30.0);
       onFinalizeSuccess(resultData);
     } catch (err) {
       errorMsg = err.message;

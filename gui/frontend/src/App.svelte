@@ -9,6 +9,15 @@
   import IngestModal from './components/IngestModal.svelte';
   import FinalizeModal from './components/FinalizeModal.svelte';
   import RenderModal from './components/RenderModal.svelte';
+  import {
+    listEpisodes,
+    getSession,
+    toggleCut,
+    bulkToggle,
+    updateSettings,
+    addCustomCut,
+    deleteCut
+  } from './lib/api.js';
 
   let currentEpisodeId = 1;
   let sessionData = null;
@@ -40,9 +49,7 @@
 
   async function fetchEpisodesList() {
     try {
-      const res = await fetch('/api/episodes');
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = await listEpisodes();
       episodesList = data.episodes || [];
     } catch (err) {
       console.error('Failed to load episodes:', err);
@@ -53,17 +60,11 @@
     isLoading = true;
     currentEpisodeId = epId;
     try {
-      const res = await fetch(`/api/session?episode_id=${epId}`);
-      if (!res.ok) {
-        // No session exists, prompt ingestion
-        isIngestOpen = true;
-        sessionData = null;
-        isLoading = false;
-        return;
-      }
-      sessionData = await res.json();
+      sessionData = await getSession(epId);
     } catch (err) {
-      console.error('Failed to load session:', err);
+      console.warn('No session exists, opening ingestion:', err);
+      isIngestOpen = true;
+      sessionData = null;
     } finally {
       isLoading = false;
     }
@@ -72,18 +73,10 @@
   async function handleToggleCut(cutId, approved) {
     if (!sessionData) return;
     try {
-      const res = await fetch(`/api/cuts/toggle?episode_id=${currentEpisodeId}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cut_id: cutId, approved })
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      
-      // Update local state
-      const cut = sessionData.state.cuts.find(c => c.id === cutId);
+      const data = await toggleCut(currentEpisodeId, cutId, approved);
+      const cut = sessionData.state.cuts.find(c => c.cut_id === cutId || c.id === cutId);
       if (cut) cut.approved = data.approved;
-      sessionData.metrics = data.metrics;
+      if (data.metrics) sessionData.metrics = data.metrics;
       sessionData = { ...sessionData };
     } catch (err) {
       console.error('Failed to toggle cut:', err);
@@ -93,21 +86,13 @@
   async function handleBulkAction(category, approved) {
     if (!sessionData) return;
     try {
-      const res = await fetch(`/api/cuts/bulk?episode_id=${currentEpisodeId}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ category, approved })
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-
-      // Update all matching cuts locally
+      await bulkToggle(currentEpisodeId, category, approved);
       sessionData.state.cuts.forEach(c => {
         if (!category || c.category === category) {
           c.approved = approved;
         }
       });
-      sessionData.metrics = data.metrics;
+      // Refresh session data or trigger re-render
       sessionData = { ...sessionData };
     } catch (err) {
       console.error('Failed to apply bulk cut action:', err);
@@ -118,14 +103,8 @@
     if (!sessionData) return;
     sessionData.state.padding_sec = newPaddingSec;
     try {
-      const res = await fetch(`/api/settings?episode_id=${currentEpisodeId}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ padding_sec: newPaddingSec })
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      sessionData.metrics = data.metrics;
+      const data = await updateSettings(currentEpisodeId, newPaddingSec, null);
+      if (data.metrics) sessionData.metrics = data.metrics;
       sessionData = { ...sessionData };
     } catch (err) {
       console.error('Failed to update padding:', err);
@@ -136,14 +115,8 @@
     if (!sessionData) return;
     sessionData.state.skip_asset_generation = skipAssets;
     try {
-      const res = await fetch(`/api/settings?episode_id=${currentEpisodeId}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ skip_asset_generation: skipAssets })
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      sessionData.metrics = data.metrics;
+      const data = await updateSettings(currentEpisodeId, null, skipAssets);
+      if (data.metrics) sessionData.metrics = data.metrics;
       sessionData = { ...sessionData };
     } catch (err) {
       console.error('Failed to update assets setting:', err);
@@ -153,38 +126,21 @@
   async function handleAddCustomCut(cutData) {
     if (!sessionData) return;
     try {
-      const res = await fetch(`/api/cuts/add?episode_id=${currentEpisodeId}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cutData)
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        alert(err.detail || 'Failed to add custom cut');
-        return;
-      }
-      const data = await res.json();
-      sessionData.state.cuts.push(data.cut);
+      const newCut = await addCustomCut(currentEpisodeId, cutData);
+      sessionData.state.cuts.push(newCut);
       sessionData.state.cuts.sort((a, b) => a.start_sec - b.start_sec);
-      sessionData.metrics = data.metrics;
       sessionData = { ...sessionData };
     } catch (err) {
       console.error('Failed to add custom cut:', err);
+      alert('Failed to add custom cut');
     }
   }
 
   async function handleDeleteCut(cutId) {
     if (!sessionData) return;
     try {
-      const res = await fetch(`/api/cuts/delete?episode_id=${currentEpisodeId}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cut_id: cutId })
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      sessionData.state.cuts = sessionData.state.cuts.filter(c => c.id !== cutId);
-      sessionData.metrics = data.metrics;
+      await deleteCut(currentEpisodeId, cutId);
+      sessionData.state.cuts = sessionData.state.cuts.filter(c => c.cut_id !== cutId && c.id !== cutId);
       sessionData = { ...sessionData };
     } catch (err) {
       console.error('Failed to delete cut:', err);
@@ -278,6 +234,7 @@
       <VideoPlayer 
         bind:this={videoPlayerRef}
         episodeId={currentEpisodeId}
+        mediaPath={sessionData?.media_path || ''}
         cuts={cutsList}
         paddingSec={sessionData?.state?.padding_sec || 0.25}
         bind:currentTime

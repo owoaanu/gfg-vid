@@ -16,6 +16,9 @@ fn main() {
             commands::list_episodes,
             commands::finalize_project,
             commands::render_mp4,
+            commands::save_uploaded_file,
+            commands::list_input_files,
+            commands::ingest_episode,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

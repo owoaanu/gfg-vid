@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import { listInputFiles, listEpisodes, uploadFile, ingestEpisode } from '../lib/api.js';
 
   export let isOpen = false;
   export let onClose = () => {};
@@ -48,9 +49,7 @@
 
   async function fetchFiles() {
     try {
-      const res = await fetch('/api/files');
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = await listInputFiles();
       availableVideos = data.videos || [];
       availableTranscripts = data.transcripts || [];
     } catch (err) {
@@ -60,9 +59,7 @@
 
   async function determineNextEpisodeId() {
     try {
-      const res = await fetch('/api/episodes');
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = await listEpisodes();
       if (data.episodes && data.episodes.length > 0) {
         const validIds = data.episodes.map(e => e.episode_id).filter(id => id < 90);
         const maxId = validIds.length > 0 ? Math.max(...validIds) : 0;
@@ -85,23 +82,12 @@
   }
 
   async function uploadFileToServer(file, type) {
-    const formData = new FormData();
-    formData.append('file', file);
-
     if (type === 'video') isUploadingVideo = true;
     else isUploadingVtt = true;
     errorMsg = '';
 
     try {
-      const res = await fetch('/api/upload', {
-        method: 'POST',
-        body: formData
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || 'Upload failed');
-      }
-      const data = await res.json();
+      const data = await uploadFile(file);
       if (type === 'video') {
         videoFile = data.filepath;
         videoUploadName = data.filename;
@@ -127,7 +113,7 @@
       }
     } catch (err) {
       if (err.message && (err.message.includes('Failed to fetch') || err.name === 'TypeError')) {
-        errorMsg = 'Cannot connect to backend server. Please verify that the pipeline studio is running (.venv/bin/python run_gui.py).';
+        errorMsg = 'Cannot connect to backend server. Please verify that the pipeline studio is running.';
       } else {
         errorMsg = `Failed to upload ${type}: ${err.message}`;
       }
@@ -186,18 +172,7 @@
         force: true
       };
 
-      const res = await fetch('/api/ingest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || 'Ingestion failed');
-      }
-
-      const result = await res.json();
+      const result = await ingestEpisode(payload);
       onIngestSuccess(result);
       onClose();
     } catch (err) {

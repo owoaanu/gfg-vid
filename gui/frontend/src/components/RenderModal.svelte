@@ -1,4 +1,6 @@
 <script>
+  import { renderMp4 } from '../lib/api.js';
+
   export let isOpen = false;
   export let episodeId = 1;
   export let onClose = () => {};
@@ -26,15 +28,7 @@
     errorMsg = '';
 
     try {
-      const res = await fetch(`/api/render?episode_id=${episodeId}&quality=${quality}`, {
-        method: 'POST'
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || 'FFmpeg rendering failed');
-      }
-
-      renderResult = await res.json();
+      renderResult = await renderMp4(episodeId, quality);
       onRenderSuccess(renderResult);
     } catch (err) {
       errorMsg = err.message;
