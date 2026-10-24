@@ -2,7 +2,7 @@
 members = [
     "crates/gfg-core",
     "crates/gfg-cli",
-    # "crates/gfg-desktop", # Tauri GUI desktop application
+    "crates/gfg-desktop",
 ]
 resolver = "2"
 
