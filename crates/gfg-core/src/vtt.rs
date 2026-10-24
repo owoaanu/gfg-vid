@@ -22,9 +22,21 @@ static COLON_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("Valid speaker colon regex")
 });
 
-static STUTTER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b([A-Za-z]{2,})\s+\1\b").expect("Valid stutter regex")
-});
+/// Detects consecutive repeated words (vocal stutters) like "the the" or "we we"
+pub fn find_consecutive_repeated_word(text: &str) -> Option<String> {
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphabetic()))
+        .filter(|w| w.len() >= 2)
+        .collect();
+
+    for window in words.windows(2) {
+        if window[0].eq_ignore_ascii_case(window[1]) {
+            return Some(format!("{} {}", window[0], window[1]));
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NormalizedCue {
@@ -272,7 +284,7 @@ pub fn detect_mechanical_cuts(
     // 2. Vocal stutters
     if detect_stutters {
         for cue in cues {
-            if let Some(mat) = STUTTER_RE.find(&cue.text) {
+            if let Some(repetition) = find_consecutive_repeated_word(&cue.text) {
                 if cue.duration_sec <= 4.0 {
                     cuts.push(CutSegment {
                         id: cut_id,
@@ -280,7 +292,7 @@ pub fn detect_mechanical_cuts(
                         end_sec: cue.end_sec,
                         duration_sec: cue.duration_sec,
                         category: CutCategory::Technical,
-                        reason: format!("Vocal stutter / word repetition ('{}')", mat.as_str()),
+                        reason: format!("Vocal stutter / word repetition ('{}')", repetition),
                         transcript_snippet: cue.text.clone(),
                         approved: true,
                     });
@@ -340,5 +352,21 @@ mod tests {
         let gaps = find_silence_gaps(&cues, 2.0);
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0], (4.0, 8.0, 4.0));
+    }
+
+    #[test]
+    fn test_detect_stutters() {
+        assert_eq!(
+            find_consecutive_repeated_word("I think the the problem is clear"),
+            Some("the the".to_string())
+        );
+        assert_eq!(
+            find_consecutive_repeated_word("Wait, wait! That is amazing."),
+            Some("Wait wait".to_string())
+        );
+        assert_eq!(
+            find_consecutive_repeated_word("No repetition here"),
+            None
+        );
     }
 }
