@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { listInputFiles, listEpisodes, uploadFile, ingestEpisode } from '../lib/api.js';
+  import { listInputFiles, listEpisodes, pickFile, uploadFile, ingestEpisode, logToTerminal } from '../lib/api.js';
 
   export let isOpen = false;
   export let onClose = () => {};
@@ -21,21 +21,9 @@
   let availableTranscripts = [];
 
   let isSubmitting = false;
-  let isUploadingVideo = false;
-  let isUploadingVtt = false;
   let errorMsg = '';
 
-  let videoUploadName = '';
-  let vttUploadName = '';
-  let videoUploadSize = '';
-  let vttUploadSize = '';
-
-  let videoInputMode = 'upload'; // 'upload' or 'browse'
-  let vttInputMode = 'upload'; // 'upload' or 'browse'
-
   let dialogEl;
-  let videoFileInputEl;
-  let vttFileInputEl;
 
   $: if (dialogEl) {
     if (isOpen && !dialogEl.open) {
@@ -73,63 +61,93 @@
     }
   }
 
-  function formatBytes(bytes) {
-    if (!bytes) return '0 B';
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  function parseMetadataFromPath(filepath, isVideo = true) {
+    if (!filepath) return;
+    const filename = filepath.split('/').pop().split('\\').pop();
+    
+    // Auto-detect Episode Number
+    const epMatch = filename.match(/(?:episode|ep)[_.\s-]*(\d+)/i);
+    if (epMatch && epMatch[1]) {
+      episodeId = parseInt(epMatch[1], 10);
+    }
+
+    // Auto-populate Title if empty
+    if (!title) {
+      if (isVideo) {
+        title = filename.replace(/\.[^/.]+$/, '').replace(/[_\-]/g, ' ').trim();
+      } else {
+        title = filename.replace(/\.[^/.]+$/, '').replace(/(transcript|webvtt|vtt)/gi, '').replace(/[_\-]/g, ' ').trim();
+      }
+    }
   }
 
-  async function uploadFileToServer(file, type) {
-    if (type === 'video') isUploadingVideo = true;
-    else isUploadingVtt = true;
+  async function selectNativeVideo() {
     errorMsg = '';
-
     try {
-      const data = await uploadFile(file);
-      if (type === 'video') {
-        videoFile = data.filepath;
-        videoUploadName = data.filename;
-        videoUploadSize = formatBytes(data.size_bytes);
-        if (!title) {
-          title = data.filename.replace(/\.[^/.]+$/, '').replace(/[_\-]/g, ' ');
-        }
-        const epMatch = data.filename.match(/(?:episode|ep)[_.\s-]*(\d+)/i);
-        if (epMatch && epMatch[1]) {
-          episodeId = parseInt(epMatch[1], 10);
-        }
-      } else {
-        vttFile = data.filepath;
-        vttUploadName = data.filename;
-        vttUploadSize = formatBytes(data.size_bytes);
-        const epMatch = data.filename.match(/(?:episode|ep)[_.\s-]*(\d+)/i);
-        if (epMatch && epMatch[1]) {
-          episodeId = parseInt(epMatch[1], 10);
-        }
-        if (!title) {
-          title = data.filename.replace(/\.[^/.]+$/, '').replace(/(transcript|webvtt|vtt)/gi, '').replace(/[_\-]/g, ' ').trim();
-        }
+      const selected = await pickFile('Select Video File', ['mp4', 'mov', 'mkv', 'webm']);
+      if (selected) {
+        videoFile = selected;
+        parseMetadataFromPath(selected, true);
       }
     } catch (err) {
-      errorMsg = `Failed to process ${type}: ${err.message || err}`;
-    } finally {
-      if (type === 'video') isUploadingVideo = false;
-      else isUploadingVtt = false;
+      errorMsg = `Failed to open file picker: ${err.message || err}`;
+    }
+  }
+
+  async function selectNativeVtt() {
+    errorMsg = '';
+    try {
+      const selected = await pickFile('Select WebVTT Transcript File', ['vtt']);
+      if (selected) {
+        vttFile = selected;
+        parseMetadataFromPath(selected, false);
+      }
+    } catch (err) {
+      errorMsg = `Failed to open file picker: ${err.message || err}`;
     }
   }
 
   function handleVideoDrop(e) {
     e.preventDefault();
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      uploadFileToServer(e.dataTransfer.files[0], 'video');
+      const file = e.dataTransfer.files[0];
+      // In Tauri / desktop webview, file.path contains the local disk path
+      if (file.path) {
+        videoFile = file.path;
+        parseMetadataFromPath(file.path, true);
+      } else {
+        uploadFallback(file, 'video');
+      }
     }
   }
 
   function handleVttDrop(e) {
     e.preventDefault();
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      uploadFileToServer(e.dataTransfer.files[0], 'vtt');
+      const file = e.dataTransfer.files[0];
+      if (file.path) {
+        vttFile = file.path;
+        parseMetadataFromPath(file.path, false);
+      } else {
+        uploadFallback(file, 'vtt');
+      }
+    }
+  }
+
+  async function uploadFallback(file, type) {
+    errorMsg = '';
+    try {
+      logToTerminal('INFO', `Drag-dropped file lacks path, importing natively: ${file.name}`, 'FALLBACK');
+      const data = await uploadFile(file);
+      if (type === 'video') {
+        videoFile = data.filepath;
+        parseMetadataFromPath(data.filename, true);
+      } else {
+        vttFile = data.filepath;
+        parseMetadataFromPath(data.filename, false);
+      }
+    } catch (err) {
+      errorMsg = `Failed to process ${type}: ${err.message || err}`;
     }
   }
 
@@ -139,7 +157,7 @@
       return;
     }
     if (!videoFile || !vttFile) {
-      errorMsg = 'Please provide both a video file and a WebVTT transcript file';
+      errorMsg = 'Please select both a video file and a WebVTT transcript file';
       return;
     }
 
@@ -172,7 +190,7 @@
       onIngestSuccess(result);
       onClose();
     } catch (err) {
-      errorMsg = err.message;
+      errorMsg = err.message || String(err);
     } finally {
       isSubmitting = false;
     }
@@ -197,8 +215,8 @@
       <div class="header-title-group">
         <span class="header-icon">🎬</span>
         <div>
-          <h2>Ingest Video & Run AI Analysis</h2>
-          <p class="modal-subtitle">Upload custom MP4 video and VTT transcript to analyze proposed cuts</p>
+          <h2>Ingest Episode & Run AI Analysis</h2>
+          <p class="modal-subtitle">Direct native desktop file ingestion (no uploading or copying required)</p>
         </div>
       </div>
       <button class="btn-close" on:click={onClose} aria-label="Close modal">✕</button>
@@ -223,180 +241,110 @@
           <input id="ingestTitle" type="text" placeholder="e.g. Distributed Consensus in Production" bind:value={title} />
         </div>
 
-        <!-- Custom Video File Input Section -->
-        <div class="form-group full-width drop-card">
+        <!-- Native Video File Selection Card -->
+        <div class="form-group full-width file-picker-card">
           <div class="card-header-bar">
-            <span class="field-title">🎥 Video Source (.mp4, .mov, .mkv)</span>
-            <div class="toggle-mode-pills">
-              <button 
-                type="button" 
-                class="pill-btn" 
-                class:active={videoInputMode === 'upload'} 
-                on:click={() => videoInputMode = 'upload'}
-              >
-                Upload File
-              </button>
-              <button 
-                type="button" 
-                class="pill-btn" 
-                class:active={videoInputMode === 'browse'} 
-                on:click={() => videoInputMode = 'browse'}
-              >
-                Existing / Path
-              </button>
-            </div>
+            <span class="field-title">🎥 Video Source (.mp4, .mov, .mkv, .webm)</span>
+            <button type="button" class="btn-native-action" on:click={selectNativeVideo}>
+              📂 Browse System...
+            </button>
           </div>
 
-          {#if videoInputMode === 'upload'}
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div 
-              class="dropzone-area" 
-              on:dragover|preventDefault 
-              on:drop={handleVideoDrop}
-              on:click={() => videoFileInputEl.click()}
-            >
-              <input 
-                type="file" 
-                accept="video/mp4,video/quicktime,video/x-matroska,video/webm" 
-                bind:this={videoFileInputEl} 
-                style="display: none;" 
-                on:change={(e) => e.target.files[0] && uploadFileToServer(e.target.files[0], 'video')} 
-              />
-              {#if isUploadingVideo}
-                <div class="drop-status">
-                  <span class="spinner"></span>
-                  <p>Uploading video file to server...</p>
-                </div>
-              {:else if videoUploadName}
-                <div class="drop-status ready">
-                  <span class="status-icon">✓</span>
-                  <div class="file-meta">
-                    <span class="filename font-mono">{videoUploadName}</span>
-                    <span class="filesize">{videoUploadSize}</span>
-                  </div>
-                  <button type="button" class="btn-replace" on:click|stopPropagation={() => videoFileInputEl.click()}>Change</button>
-                </div>
-              {:else}
-                <div class="drop-prompt">
-                  <span class="upload-icon">📁</span>
-                  <p class="drop-main-text">Drag & drop your raw video file here, or <span class="highlight">browse</span></p>
-                  <p class="drop-sub-text">MP4, MOV, MKV supported</p>
-                </div>
-              {/if}
-            </div>
-          {:else}
-            <div class="path-select-box">
-              {#if availableVideos.length > 0}
-                <select bind:value={videoFile}>
-                  <option value="">-- Choose from available workspace files --</option>
-                  {#each availableVideos as vid}
-                    <option value="{vid}">{vid}</option>
-                  {/each}
-                </select>
-              {/if}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div 
+            class="native-dropzone" 
+            on:dragover|preventDefault 
+            on:drop={handleVideoDrop}
+          >
+            <div class="path-input-group">
               <input 
                 type="text" 
-                placeholder="Or enter direct path (e.g. input/my_webinar.mp4)" 
+                placeholder="Click 'Browse System...' or drop video file here" 
                 bind:value={videoFile} 
+                on:input={() => parseMetadataFromPath(videoFile, true)}
               />
+              {#if videoFile}
+                <button type="button" class="btn-clear" on:click={() => videoFile = ''} title="Clear path">✕</button>
+              {/if}
             </div>
-          {/if}
+
+            {#if availableVideos.length > 0}
+              <div class="chips-container">
+                <span class="chips-label">Workspace Files:</span>
+                {#each availableVideos as vid}
+                  <button 
+                    type="button" 
+                    class="chip" 
+                    class:active={videoFile === vid}
+                    on:click={() => { videoFile = vid; parseMetadataFromPath(vid, true); }}
+                  >
+                    {vid}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
         </div>
 
-        <!-- Custom VTT Transcript Input Section -->
-        <div class="form-group full-width drop-card">
+        <!-- Native WebVTT Transcript Selection Card -->
+        <div class="form-group full-width file-picker-card">
           <div class="card-header-bar">
             <span class="field-title">📄 WebVTT Transcript (.vtt)</span>
-            <div class="toggle-mode-pills">
-              <button 
-                type="button" 
-                class="pill-btn" 
-                class:active={vttInputMode === 'upload'} 
-                on:click={() => vttInputMode = 'upload'}
-              >
-                Upload VTT
-              </button>
-              <button 
-                type="button" 
-                class="pill-btn" 
-                class:active={vttInputMode === 'browse'} 
-                on:click={() => vttInputMode = 'browse'}
-              >
-                Existing / Path
-              </button>
-            </div>
+            <button type="button" class="btn-native-action" on:click={selectNativeVtt}>
+              📂 Browse System...
+            </button>
           </div>
 
-          {#if vttInputMode === 'upload'}
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div 
-              class="dropzone-area" 
-              on:dragover|preventDefault 
-              on:drop={handleVttDrop}
-              on:click={() => vttFileInputEl.click()}
-            >
-              <input 
-                type="file" 
-                accept=".vtt,text/vtt" 
-                bind:this={vttFileInputEl} 
-                style="display: none;" 
-                on:change={(e) => e.target.files[0] && uploadFileToServer(e.target.files[0], 'vtt')} 
-              />
-              {#if isUploadingVtt}
-                <div class="drop-status">
-                  <span class="spinner"></span>
-                  <p>Uploading transcript...</p>
-                </div>
-              {:else if vttUploadName}
-                <div class="drop-status ready">
-                  <span class="status-icon">✓</span>
-                  <div class="file-meta">
-                    <span class="filename font-mono">{vttUploadName}</span>
-                    <span class="filesize">{vttUploadSize}</span>
-                  </div>
-                  <button type="button" class="btn-replace" on:click|stopPropagation={() => vttFileInputEl.click()}>Change</button>
-                </div>
-              {:else}
-                <div class="drop-prompt">
-                  <span class="upload-icon">📝</span>
-                  <p class="drop-main-text">Drag & drop WebVTT transcript file here, or <span class="highlight">browse</span></p>
-                  <p class="drop-sub-text">Google Meet, Zoom, or Whisper WebVTT</p>
-                </div>
-              {/if}
-            </div>
-          {:else}
-            <div class="path-select-box">
-              {#if availableTranscripts.length > 0}
-                <select bind:value={vttFile}>
-                  <option value="">-- Choose from available workspace files --</option>
-                  {#each availableTranscripts as vtt}
-                    <option value="{vtt}">{vtt}</option>
-                  {/each}
-                </select>
-              {/if}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div 
+            class="native-dropzone" 
+            on:dragover|preventDefault 
+            on:drop={handleVttDrop}
+          >
+            <div class="path-input-group">
               <input 
                 type="text" 
-                placeholder="Or enter direct path (e.g. input/my_transcript.vtt)" 
+                placeholder="Click 'Browse System...' or drop .vtt transcript here" 
                 bind:value={vttFile} 
+                on:input={() => parseMetadataFromPath(vttFile, false)}
               />
+              {#if vttFile}
+                <button type="button" class="btn-clear" on:click={() => vttFile = ''} title="Clear path">✕</button>
+              {/if}
             </div>
-          {/if}
+
+            {#if availableTranscripts.length > 0}
+              <div class="chips-container">
+                <span class="chips-label">Workspace Files:</span>
+                {#each availableTranscripts as vtt}
+                  <button 
+                    type="button" 
+                    class="chip" 
+                    class:active={vttFile === vtt}
+                    on:click={() => { vttFile = vtt; parseMetadataFromPath(vtt, false); }}
+                  >
+                    {vtt}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
         </div>
 
-        <!-- Speaker and Series Metadata -->
+        <!-- Speaker Info -->
         <div class="form-group">
-          <label for="ingestSpeaker">Presenter Name</label>
-          <input id="ingestSpeaker" type="text" placeholder="Alex Rivera" bind:value={primarySpeaker} />
+          <label for="ingestSpeaker">Primary Speaker Name</label>
+          <input id="ingestSpeaker" type="text" placeholder="e.g. Dr. Alex Mercer" bind:value={primarySpeaker} />
         </div>
 
         <div class="form-group flex-2">
-          <label for="ingestSpeakerTitle">Presenter Title / Role</label>
-          <input id="ingestSpeakerTitle" type="text" placeholder="Principal Systems Architect" bind:value={primarySpeakerTitle} />
+          <label for="ingestSpeakerTitle">Speaker Title / Company</label>
+          <input id="ingestSpeakerTitle" type="text" placeholder="e.g. Principal Systems Architect" bind:value={primarySpeakerTitle} />
         </div>
 
-        <!-- Editorial Controls -->
-        <div class="form-group">
-          <label for="ingestMode">Editorial Style</label>
+        <!-- Pipeline Settings -->
+        <div class="form-group flex-2">
+          <label for="ingestMode">Editorial Mode</label>
           <select id="ingestMode" bind:value={editorialMode}>
             <option value="descript_aggressive">Descript Aggressive (Tight cuts, stutters removed)</option>
             <option value="standard">Standard (Moderate editorial trims)</option>
@@ -411,8 +359,8 @@
     </div>
 
     <div class="modal-footer">
-      <button class="btn btn-secondary" on:click={onClose} disabled={isSubmitting || isUploadingVideo || isUploadingVtt}>Cancel</button>
-      <button class="btn btn-primary" on:click={handleIngest} disabled={isSubmitting || isUploadingVideo || isUploadingVtt}>
+      <button class="btn btn-secondary" on:click={onClose} disabled={isSubmitting}>Cancel</button>
+      <button class="btn btn-primary" on:click={handleIngest} disabled={isSubmitting}>
         {#if isSubmitting}
           <span class="spinner"></span> Running Gemini Editorial Analysis...
         {:else}
@@ -478,23 +426,32 @@
   }
 
   .btn-close {
-    font-size: 1.2rem;
+    background: transparent;
     color: var(--text-muted);
+    font-size: 1.1rem;
+    padding: 0.25rem;
+    cursor: pointer;
+    border: none;
+    border-radius: var(--radius-sm);
+  }
+
+  .btn-close:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .error-banner {
+    background: rgba(239, 68, 68, 0.15);
+    border-left: 4px solid var(--color-danger);
+    padding: 0.75rem 1.25rem;
+    color: #fca5a5;
+    font-size: 0.85rem;
   }
 
   .modal-body {
     padding: 1.5rem;
-    max-height: 70vh;
+    max-height: 75vh;
     overflow-y: auto;
-  }
-
-  .error-banner {
-    background: rgba(244, 63, 94, 0.15);
-    border-bottom: 1px solid var(--accent-rose);
-    color: #fecdd3;
-    padding: 0.75rem 1.5rem;
-    font-size: 0.85rem;
-    font-weight: 500;
   }
 
   .form-grid {
@@ -549,8 +506,8 @@
     box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
   }
 
-  /* File Dropzone Cards */
-  .drop-card {
+  /* Native Desktop File Picker Card */
+  .file-picker-card {
     background: rgba(0, 0, 0, 0.25);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
@@ -570,169 +527,116 @@
     color: var(--text-primary);
   }
 
-  .toggle-mode-pills {
-    display: flex;
-    background: rgba(255, 255, 255, 0.06);
-    border-radius: var(--radius-full);
-    padding: 2px;
-  }
-
-  .pill-btn {
-    font-size: 0.72rem;
+  .btn-native-action {
+    background: rgba(99, 102, 241, 0.15);
+    color: var(--accent-primary);
+    border: 1px solid rgba(99, 102, 241, 0.35);
+    border-radius: var(--radius-md);
+    padding: 0.35rem 0.75rem;
+    font-size: 0.8rem;
     font-weight: 600;
-    padding: 0.2rem 0.65rem;
-    border-radius: var(--radius-full);
-    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.2s ease;
   }
 
-  .pill-btn.active {
+  .btn-native-action:hover {
     background: var(--accent-primary);
     color: white;
   }
 
-  .dropzone-area {
-    border: 2px dashed rgba(255, 255, 255, 0.18);
-    border-radius: var(--radius-md);
-    padding: 1.1rem;
-    text-align: center;
-    cursor: pointer;
-    background: rgba(255, 255, 255, 0.02);
-    transition: all 0.2s ease;
-  }
-
-  .dropzone-area:hover {
-    border-color: var(--accent-primary);
-    background: rgba(99, 102, 241, 0.05);
-  }
-
-  .drop-prompt {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 0.25rem;
-  }
-
-  .upload-icon {
-    font-size: 1.6rem;
-  }
-
-  .drop-main-text {
-    font-size: 0.85rem;
-    color: var(--text-primary);
-    font-weight: 500;
-  }
-
-  .drop-main-text .highlight {
-    color: var(--accent-cyan);
-    text-decoration: underline;
-  }
-
-  .drop-sub-text {
-    font-size: 0.74rem;
-    color: var(--text-muted);
-  }
-
-  .drop-status {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0.75rem;
-    padding: 0.25rem;
-  }
-
-  .drop-status.ready {
-    justify-content: space-between;
-    background: rgba(16, 185, 129, 0.12);
-    border: 1px solid rgba(16, 185, 129, 0.35);
-    border-radius: var(--radius-sm);
-    padding: 0.5rem 0.85rem;
-  }
-
-  .status-icon {
-    color: var(--accent-emerald);
-    font-weight: 800;
-    font-size: 1.1rem;
-  }
-
-  .file-meta {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    overflow: hidden;
-  }
-
-  .filename {
-    font-size: 0.85rem;
-    color: var(--text-primary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 320px;
-  }
-
-  .filesize {
-    font-size: 0.72rem;
-    color: var(--accent-emerald);
-  }
-
-  .btn-replace {
-    font-size: 0.75rem;
-    padding: 0.25rem 0.6rem;
-    border-radius: var(--radius-sm);
-    background: rgba(255, 255, 255, 0.1);
-    color: var(--text-secondary);
-  }
-
-  .btn-replace:hover {
-    background: rgba(255, 255, 255, 0.2);
-    color: white;
-  }
-
-  .path-select-box {
+  .native-dropzone {
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
+  }
+
+  .path-input-group {
+    display: flex;
+    position: relative;
+    align-items: center;
+  }
+
+  .path-input-group input {
+    width: 100%;
+    padding-right: 2.2rem;
+    font-family: monospace;
+    font-size: 0.82rem;
+  }
+
+  .btn-clear {
+    position: absolute;
+    right: 0.5rem;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 0.9rem;
+    padding: 0.2rem 0.4rem;
+  }
+
+  .btn-clear:hover {
+    color: var(--text-primary);
+  }
+
+  /* Workspace Chips */
+  .chips-container {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    padding-top: 0.2rem;
+  }
+
+  .chips-label {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .chip {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: var(--text-secondary);
+    padding: 0.2rem 0.55rem;
+    border-radius: var(--radius-sm);
+    font-size: 0.75rem;
+    font-family: monospace;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .chip:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--text-primary);
+    border-color: rgba(255, 255, 255, 0.2);
+  }
+
+  .chip.active {
+    background: rgba(99, 102, 241, 0.2);
+    border-color: var(--accent-primary);
+    color: var(--accent-primary);
   }
 
   .modal-footer {
     display: flex;
     justify-content: flex-end;
-    align-items: center;
     gap: 0.75rem;
-    padding: 1.25rem 1.5rem;
+    padding: 1rem 1.5rem;
     border-top: 1px solid var(--border-subtle);
-    background: rgba(17, 24, 39, 0.5);
+    background: rgba(17, 24, 39, 0.95);
   }
 
   .btn {
-    padding: 0.65rem 1.25rem;
-    border-radius: var(--radius-md);
-    font-size: 0.9rem;
+    padding: 0.6rem 1.2rem;
+    font-size: 0.88rem;
     font-weight: 600;
-    display: inline-flex;
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    display: flex;
     align-items: center;
     gap: 0.5rem;
-  }
-
-  .btn-secondary {
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--text-secondary);
-  }
-
-  .btn-secondary:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.15);
-    color: var(--text-primary);
-  }
-
-  .btn-primary {
-    background: var(--accent-primary);
-    color: white;
-    box-shadow: var(--shadow-glow);
-  }
-
-  .btn-primary:hover:not(:disabled) {
-    background: var(--accent-primary-hover);
-    transform: translateY(-1px);
+    border: none;
+    transition: all 0.2s ease;
   }
 
   .btn:disabled {
@@ -740,10 +644,30 @@
     cursor: not-allowed;
   }
 
+  .btn-secondary {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .btn-secondary:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-primary);
+  }
+
+  .btn-primary {
+    background: var(--accent-primary);
+    color: white;
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
   .spinner {
     display: inline-block;
-    width: 1rem;
-    height: 1rem;
+    width: 0.85rem;
+    height: 0.85rem;
     border: 2px solid rgba(255, 255, 255, 0.3);
     border-radius: 50%;
     border-top-color: white;

@@ -73,6 +73,18 @@ export async function listInputFiles() {
   return invokeTauri('list_input_files');
 }
 
+export async function pickFile(title, filterExt = []) {
+  await logToTerminal('INFO', `Opening native file picker: "${title}" [${filterExt.join(', ')}]`, 'FILE_PICKER');
+  const path = await invokeTauri('pick_file', {
+    title,
+    filterExt
+  });
+  if (path) {
+    await logToTerminal('INFO', `User selected native path: ${path}`, 'FILE_PICKER');
+  }
+  return path;
+}
+
 export async function uploadFile(file) {
   await logToTerminal('INFO', `Reading and transferring file: ${file.name} (${file.size} bytes)`, 'UPLOAD');
   

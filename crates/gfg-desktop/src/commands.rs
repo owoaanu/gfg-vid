@@ -656,3 +656,44 @@ pub fn log_client(level: String, message: String, context: Option<String>) {
     }
 }
 
+#[tauri::command]
+pub fn pick_file(title: String, filter_ext: Vec<String>) -> Result<Option<String>, String> {
+    // 1. Try zenity (standard on GNOME / Ubuntu Linux desktops)
+    let mut cmd = std::process::Command::new("zenity");
+    cmd.arg("--file-selection").arg(format!("--title={}", title));
+
+    if !filter_ext.is_empty() {
+        let pattern: Vec<String> = filter_ext.iter().map(|ext| format!("*.{}", ext)).collect();
+        cmd.arg(format!("--file-filter=Supported files | {}", pattern.join(" ")));
+    }
+
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Ok(Some(path));
+            }
+        }
+        return Ok(None);
+    }
+
+    // 2. Try kdialog (KDE desktops)
+    let mut kcmd = std::process::Command::new("kdialog");
+    kcmd.arg("--getopenfilename")
+        .arg(".")
+        .arg(format!("--title={}", title));
+
+    if let Ok(out) = kcmd.output() {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Ok(Some(path));
+            }
+        }
+        return Ok(None);
+    }
+
+    Err("No native file dialog tool found (zenity or kdialog). You can enter the path manually.".to_string())
+}
+
+
