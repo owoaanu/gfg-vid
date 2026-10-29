@@ -9,6 +9,8 @@
   import IngestModal from './components/IngestModal.svelte';
   import FinalizeModal from './components/FinalizeModal.svelte';
   import RenderModal from './components/RenderModal.svelte';
+  import SettingsModal from './components/SettingsModal.svelte';
+  import BlockingLoader from './components/BlockingLoader.svelte';
   import {
     listEpisodes,
     getSession,
@@ -16,12 +18,14 @@
     bulkToggle,
     updateSettings,
     addCustomCut,
-    deleteCut
+    deleteCut,
+    getAppSettings
   } from './lib/api.js';
 
-  let currentEpisodeId = 1;
+  let currentEpisodeId = null;
   let sessionData = null;
   let episodesList = [];
+  let appSettings = null;
   let filter = 'ALL';
   let auditionMode = true;
 
@@ -33,9 +37,16 @@
   let isIngestOpen = false;
   let isFinalizeOpen = false;
   let isRenderOpen = false;
+  let isSettingsOpen = false;
   let isLoading = true;
 
   onMount(async () => {
+    try {
+      appSettings = await getAppSettings();
+    } catch (e) {
+      console.warn('Initial settings load failed:', e);
+    }
+
     await fetchEpisodesList();
     if (episodesList && episodesList.length > 0) {
       const latestEp = episodesList[episodesList.length - 1];
@@ -45,6 +56,14 @@
       isLoading = false;
     }
   });
+
+  function handleSettingsSave(newSettings) {
+    appSettings = newSettings;
+    if (sessionData) {
+      sessionData.series_name = newSettings.project_name;
+      sessionData = { ...sessionData };
+    }
+  }
 
   async function fetchEpisodesList() {
     try {
@@ -213,26 +232,29 @@
 <div class="studio-app">
   <!-- Top Navigation Header -->
   <Header 
-    seriesName={sessionData?.series_name || 'WEBINAR SERIES'}
-    episodeTitle={sessionData?.title || `Episode ${currentEpisodeId}`}
+    seriesName={sessionData?.series_name || appSettings?.project_name || 'GFG Studio'}
+    episodeTitle={sessionData?.title || (currentEpisodeId ? `Episode ${currentEpisodeId}` : 'No Session Active')}
     {currentEpisodeId}
+    {episodesList}
     isFinalized={sessionData?.state?.is_finalized || false}
+    onSelectEpisode={(id) => loadSession(id)}
     onOpenIngest={() => isIngestOpen = true}
     onOpenFinalize={() => isFinalizeOpen = true}
     onOpenRender={() => isRenderOpen = true}
+    onOpenSettings={() => isSettingsOpen = true}
   />
 
   <main class="main-content">
     {#if isLoading}
       <div class="loading-state">
         <div class="spinner-large"></div>
-        <p>Loading Review Session for Episode {currentEpisodeId}...</p>
+        <p>Loading Review Session{currentEpisodeId ? ` for Episode ${currentEpisodeId}` : ''}...</p>
       </div>
     {:else if !sessionData}
       <div class="empty-state-card">
         <div class="empty-icon">🎬</div>
         <h2>No Active Review Session</h2>
-        <p>Upload your webinar recording (.mp4, .mov) and WebVTT transcript to begin AI analysis and editorial review.</p>
+        <p>Upload your video recording (.mp4, .mov, .mkv, .webm) and WebVTT transcript to begin automated jump cut detection and editorial review.</p>
         <button class="btn btn-primary" on:click={() => isIngestOpen = true}>
           ⚡ Ingest & Analyze Video
         </button>
@@ -346,6 +368,15 @@
     onClose={() => isRenderOpen = false}
     onRenderSuccess={() => fetchEpisodesList()}
   />
+
+  <SettingsModal 
+    isOpen={isSettingsOpen}
+    onClose={() => isSettingsOpen = false}
+    onSave={handleSettingsSave}
+  />
+
+  <!-- Disruptive Actions Blocking Loader Overlay -->
+  <BlockingLoader />
 </div>
 
 <style>

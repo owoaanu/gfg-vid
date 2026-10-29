@@ -701,4 +701,113 @@ pub fn get_stream_port() -> u16 {
     crate::stream::get_stream_port()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub project_name: String,
+    pub default_speaker_name: String,
+    pub default_speaker_title: String,
+    pub output_dir: String,
+    pub default_padding_sec: f64,
+    pub min_silence_sec: f64,
+    pub punch_in_zoom: bool,
+    pub default_export_format: String,
+    pub default_render_quality: String,
+    pub gemini_api_key: String,
+    pub branding_template_svg: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let key = std::env::var("GEMINI_API_KEY").unwrap_or_default();
+        Self {
+            project_name: "Video Production Project".to_string(),
+            default_speaker_name: "".to_string(),
+            default_speaker_title: "".to_string(),
+            output_dir: "output".to_string(),
+            default_padding_sec: 0.25,
+            min_silence_sec: 1.5,
+            punch_in_zoom: true,
+            default_export_format: "all".to_string(),
+            default_render_quality: "draft".to_string(),
+            gemini_api_key: key,
+            branding_template_svg: "templates/lower_third_template.svg".to_string(),
+        }
+    }
+}
+
+pub fn settings_file_path() -> PathBuf {
+    PathBuf::from("config/settings.json")
+}
+
+#[tauri::command]
+pub fn get_app_settings() -> Result<AppSettings, String> {
+    let p = settings_file_path();
+    if p.exists() {
+        if let Ok(content) = fs::read_to_string(&p) {
+            if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&content) {
+                if settings.gemini_api_key.is_empty() {
+                    if let Ok(env_k) = std::env::var("GEMINI_API_KEY") {
+                        settings.gemini_api_key = env_k;
+                    }
+                }
+                return Ok(settings);
+            }
+        }
+    }
+    Ok(AppSettings::default())
+}
+
+#[tauri::command]
+pub fn save_app_settings(settings: AppSettings) -> Result<AppSettings, String> {
+    let p = settings_file_path();
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    if !settings.gemini_api_key.trim().is_empty() {
+        std::env::set_var("GEMINI_API_KEY", settings.gemini_api_key.trim());
+    }
+
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    fs::write(&p, json).map_err(|e| e.to_string())?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn pick_directory(title: String) -> Result<Option<String>, String> {
+    // 1. Try zenity
+    let mut cmd = std::process::Command::new("zenity");
+    cmd.arg("--file-selection")
+        .arg("--directory")
+        .arg(format!("--title={}", title));
+
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Ok(Some(path));
+            }
+        }
+        return Ok(None);
+    }
+
+    // 2. Try kdialog
+    let mut kcmd = std::process::Command::new("kdialog");
+    kcmd.arg("--getexistingdirectory")
+        .arg(".")
+        .arg(format!("--title={}", title));
+
+    if let Ok(out) = kcmd.output() {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Ok(Some(path));
+            }
+        }
+        return Ok(None);
+    }
+
+    Err("No native folder dialog tool found (zenity or kdialog).".to_string())
+}
+
 

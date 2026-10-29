@@ -230,3 +230,22 @@ export async function getVideoStreamUrl(episodeId, mediaPath) {
   const cleanPath = mediaPath.startsWith('/') ? mediaPath : `/${mediaPath}`;
   return `asset://localhost${cleanPath}`;
 }
+
+export async function getAppSettings() {
+  await logToTerminal('INFO', 'Loading app settings', 'SETTINGS');
+  return invokeTauri('get_app_settings');
+}
+
+export async function saveAppSettings(settings) {
+  await logToTerminal('INFO', 'Saving app settings', 'SETTINGS');
+  return invokeTauri('save_app_settings', { settings });
+}
+
+export async function pickDirectory(title = 'Select Output Directory') {
+  await logToTerminal('INFO', `Opening native folder picker: "${title}"`, 'FOLDER_PICKER');
+  const path = await invokeTauri('pick_directory', { title });
+  if (path) {
+    await logToTerminal('INFO', `User selected native folder: ${path}`, 'FOLDER_PICKER');
+  }
+  return path;
+}

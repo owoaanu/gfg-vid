@@ -1,5 +1,6 @@
 <script>
-  import { finalizeProject } from '../lib/api.js';
+  import { finalizeProject, getAppSettings } from '../lib/api.js';
+  import { runBackgroundTask } from '../lib/tasks.js';
 
   export let isOpen = false;
   export let episodeId = 1;
@@ -21,8 +22,21 @@
     if (isOpen && !dialogEl.open) {
       dialogEl.showModal();
       resultData = null;
+      loadDefaults();
     } else if (!isOpen && dialogEl.open) {
       dialogEl.close();
+    }
+  }
+
+  async function loadDefaults() {
+    try {
+      const cfg = await getAppSettings();
+      if (cfg) {
+        if (cfg.default_export_format) format = cfg.default_export_format;
+        if (cfg.punch_in_zoom !== undefined) punchIn = cfg.punch_in_zoom;
+      }
+    } catch (err) {
+      console.warn('Failed to load settings in FinalizeModal:', err);
     }
   }
 
@@ -34,18 +48,31 @@
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
   }
 
-  async function handleFinalize() {
+  async function handleFinalize(runInBackground = false) {
     isSubmitting = true;
     errorMsg = '';
 
-    try {
-      resultData = await finalizeProject(episodeId, format, bundleMode, 30.0);
-      onFinalizeSuccess(resultData);
-    } catch (err) {
-      errorMsg = err.message;
-    } finally {
-      isSubmitting = false;
+    if (runInBackground) {
+      onClose();
     }
+
+    runBackgroundTask({
+      title: `Export Package (Ep #${episodeId})`,
+      type: 'export',
+      action: async (updateProgress) => {
+        updateProgress('Assembling timeline files and assets...');
+        return await finalizeProject(episodeId, format, bundleMode, 30.0);
+      },
+      onSuccess: (data) => {
+        resultData = data;
+        isSubmitting = false;
+        onFinalizeSuccess(data);
+      },
+      onError: (err) => {
+        errorMsg = err.message || String(err);
+        isSubmitting = false;
+      }
+    });
   }
 
   function handleBackdropClick(e) {
@@ -225,14 +252,21 @@
       </div>
 
       <div class="modal-footer">
-        <button class="btn btn-secondary" on:click={onClose} disabled={isSubmitting}>Cancel</button>
-        <button class="btn btn-primary" on:click={handleFinalize} disabled={isSubmitting}>
-          {#if isSubmitting}
-            <span class="spinner"></span> Assembling & Packaging Project...
-          {:else}
-            ⚡ Generate Self-Contained Package
-          {/if}
+        <button class="btn btn-secondary" on:click={onClose} disabled={isSubmitting}>
+          {isSubmitting ? 'Run in Background & Close' : 'Cancel'}
         </button>
+        {#if isSubmitting}
+          <button class="btn btn-primary" disabled>
+            <span class="spinner"></span> Packaging in Progress...
+          </button>
+        {:else}
+          <button class="btn btn-secondary" on:click={() => handleFinalize(true)}>
+            ⚡ Export in Background
+          </button>
+          <button class="btn btn-primary" on:click={() => handleFinalize(false)}>
+            📦 Generate Package
+          </button>
+        {/if}
       </div>
     {/if}
   </div>

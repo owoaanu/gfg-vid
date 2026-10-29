@@ -1,10 +1,16 @@
 <script>
-  export let seriesName = 'WEBINAR SERIES';
-  export let episodeTitle = 'Webinar Session';
+  import ActivityHub from './ActivityHub.svelte';
+
+  export let seriesName = 'GFG Studio';
+  export let episodeTitle = 'Review Session';
+  export let currentEpisodeId = null;
+  export let episodesList = [];
   export let isFinalized = false;
+  export let onSelectEpisode = (id) => {};
   export let onOpenIngest = () => {};
   export let onOpenFinalize = () => {};
   export let onOpenRender = () => {};
+  export let onOpenSettings = () => {};
 </script>
 
 <header class="studio-header">
@@ -27,27 +33,56 @@
       <div class="divider"></div>
 
       <div class="episode-info">
-        <span class="episode-title">{episodeTitle}</span>
+        {#if episodesList && episodesList.length > 1}
+          <div class="episode-dropdown-wrap">
+            <select 
+              class="episode-select" 
+              value={currentEpisodeId} 
+              on:change={(e) => onSelectEpisode(Number(e.target.value))}
+            >
+              {#each episodesList as ep}
+                <option value={ep.episode_id}>
+                  Ep #{ep.episode_id}: {ep.title}
+                </option>
+              {/each}
+            </select>
+          </div>
+        {:else}
+          <span class="episode-title">{episodeTitle}</span>
+        {/if}
         <span class="series-tag">{seriesName}</span>
       </div>
     </div>
 
     <div class="actions-section">
-      <div class="status-pill {isFinalized ? 'status-finalized' : 'status-review'}">
-        <span class="pulse-dot"></span>
-        {isFinalized ? 'Finalized' : 'In Review'}
-      </div>
+      <!-- Non-disruptive Background Task Visual Cue Hub -->
+      <ActivityHub />
+
+      <div class="divider-sm"></div>
+
+      {#if currentEpisodeId}
+        <div class="status-pill {isFinalized ? 'status-finalized' : 'status-review'}">
+          <span class="pulse-dot"></span>
+          {isFinalized ? 'Finalized' : 'In Review'}
+        </div>
+      {/if}
 
       <button class="btn btn-ghost" on:click={onOpenIngest} title="Ingest new raw recording or transcript">
         <span>+</span> Upload
       </button>
 
-      <button class="btn btn-ghost" on:click={onOpenRender} title="Quick render MP4 with FFmpeg">
-        <span>🎥</span> Render
-      </button>
+      {#if currentEpisodeId}
+        <button class="btn btn-ghost" on:click={onOpenRender} title="Quick render MP4 with FFmpeg">
+          <span>🎥</span> Render
+        </button>
 
-      <button class="btn btn-primary" on:click={onOpenFinalize} title="Export self-contained project package (.zip)">
-        <span>📦</span> Export Package
+        <button class="btn btn-primary" on:click={onOpenFinalize} title="Export self-contained project package (.zip)">
+          <span>📦</span> Export Package
+        </button>
+      {/if}
+
+      <button class="btn btn-icon" on:click={onOpenSettings} title="Studio Settings & Config" aria-label="Studio Settings">
+        <span class="gear-icon">⚙️</span>
       </button>
     </div>
   </div>
@@ -198,5 +233,69 @@
 
   .btn-primary:hover {
     background: var(--accent-primary-hover);
+  }
+
+  .btn-icon {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    padding: 0.4rem 0.6rem;
+  }
+
+  .btn-icon:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-primary);
+    border-color: var(--border-hover);
+  }
+
+  .gear-icon {
+    font-size: 0.95rem;
+    line-height: 1;
+  }
+
+  .divider-sm {
+    width: 1px;
+    height: 16px;
+    background: var(--border-subtle);
+    margin: 0 0.15rem;
+  }
+
+  .episode-dropdown-wrap {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .episode-select {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    background-color: #0E1320;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2394A3B8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.6rem center;
+    background-size: 0.85rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.25rem 1.8rem 0.25rem 0.6rem;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    color-scheme: dark;
+    max-width: 320px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition: all 0.2s ease;
+  }
+
+  .episode-select:focus {
+    border-color: var(--accent-primary);
+    outline: none;
+  }
+
+  .episode-select option {
+    background-color: #0E1320;
+    color: #F8FAFC;
   }
 </style>

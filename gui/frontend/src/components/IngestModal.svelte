@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
-  import { listInputFiles, listEpisodes, pickFile, uploadFile, ingestEpisode, logToTerminal } from '../lib/api.js';
+  import { listInputFiles, listEpisodes, pickFile, uploadFile, ingestEpisode, getAppSettings, logToTerminal } from '../lib/api.js';
+  import { showBlockingLoader, hideBlockingLoader } from '../lib/tasks.js';
 
   export let isOpen = false;
   export let onClose = () => {};
@@ -8,7 +9,7 @@
 
   let episodeId = 1;
   let title = '';
-  let seriesName = 'Webinar Masterclass Series';
+  let seriesName = 'Video Studio';
   let primarySpeaker = '';
   let primarySpeakerTitle = '';
 
@@ -30,8 +31,23 @@
       dialogEl.showModal();
       fetchFiles();
       determineNextEpisodeId();
+      loadDefaultSettings();
     } else if (!isOpen && dialogEl.open) {
       dialogEl.close();
+    }
+  }
+
+  async function loadDefaultSettings() {
+    try {
+      const cfg = await getAppSettings();
+      if (cfg) {
+        if (cfg.project_name) seriesName = cfg.project_name;
+        if (cfg.default_speaker_name && !primarySpeaker) primarySpeaker = cfg.default_speaker_name;
+        if (cfg.default_speaker_title && !primarySpeakerTitle) primarySpeakerTitle = cfg.default_speaker_title;
+        if (cfg.min_silence_sec) minSilenceSec = cfg.min_silence_sec;
+      }
+    } catch (err) {
+      console.warn('Failed loading app settings into IngestModal:', err);
     }
   }
 
@@ -186,11 +202,26 @@
         force: true
       };
 
+      // Close modal and engage disruptive action blocker
+      if (dialogEl && dialogEl.open) {
+        dialogEl.close();
+      }
+      showBlockingLoader(
+        `Ingesting & Analyzing: ${title}`,
+        'Running Gemini AI Editorial Analysis...',
+        'Synthesizing speech transcripts, identifying semantic pauses, and computing candidate jump-cut markers. UX actions are locked to prevent state conflicts.'
+      );
+
       const result = await ingestEpisode(payload);
+      hideBlockingLoader();
       onIngestSuccess(result);
       onClose();
     } catch (err) {
+      hideBlockingLoader();
       errorMsg = err.message || String(err);
+      if (dialogEl && !dialogEl.open) {
+        dialogEl.showModal();
+      }
     } finally {
       isSubmitting = false;
     }

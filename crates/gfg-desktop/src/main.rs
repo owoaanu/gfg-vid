@@ -28,6 +28,9 @@ fn main() {
             commands::log_client,
             commands::pick_file,
             commands::get_stream_port,
+            commands::get_app_settings,
+            commands::save_app_settings,
+            commands::pick_directory,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

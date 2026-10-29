@@ -1,5 +1,6 @@
 <script>
-  import { renderMp4 } from '../lib/api.js';
+  import { renderMp4, getAppSettings } from '../lib/api.js';
+  import { runBackgroundTask } from '../lib/tasks.js';
 
   export let isOpen = false;
   export let episodeId = 1;
@@ -18,23 +19,48 @@
       dialogEl.showModal();
       renderResult = null;
       errorMsg = '';
+      loadQualityDefault();
     } else if (!isOpen && dialogEl.open) {
       dialogEl.close();
     }
   }
 
-  async function handleRender() {
+  async function loadQualityDefault() {
+    try {
+      const cfg = await getAppSettings();
+      if (cfg && cfg.default_render_quality) {
+        quality = cfg.default_render_quality;
+      }
+    } catch (err) {
+      console.warn('Failed to load default render quality:', err);
+    }
+  }
+
+  async function handleRender(runInBackground = false) {
     isRendering = true;
     errorMsg = '';
 
-    try {
-      renderResult = await renderMp4(episodeId, quality);
-      onRenderSuccess(renderResult);
-    } catch (err) {
-      errorMsg = err.message;
-    } finally {
-      isRendering = false;
+    if (runInBackground) {
+      onClose();
     }
+
+    runBackgroundTask({
+      title: `Render MP4 (Ep #${episodeId})`,
+      type: 'render',
+      action: async (updateProgress) => {
+        updateProgress(`Splicing segments & encoding (${quality})...`);
+        return await renderMp4(episodeId, quality);
+      },
+      onSuccess: (data) => {
+        renderResult = data;
+        isRendering = false;
+        onRenderSuccess(data);
+      },
+      onError: (err) => {
+        errorMsg = err.message || String(err);
+        isRendering = false;
+      }
+    });
   }
 
   function handleBackdropClick(e) {
@@ -116,14 +142,21 @@
       </div>
 
       <div class="modal-footer">
-        <button class="btn btn-secondary" on:click={onClose} disabled={isRendering}>Cancel</button>
-        <button class="btn btn-accent" on:click={handleRender} disabled={isRendering}>
-          {#if isRendering}
-            <span class="spinner"></span> Rendering with FFmpeg...
-          {:else}
-            🎥 Start MP4 Render
-          {/if}
+        <button class="btn btn-secondary" on:click={onClose} disabled={isRendering}>
+          {isRendering ? 'Run in Background & Close' : 'Cancel'}
         </button>
+        {#if isRendering}
+          <button class="btn btn-accent" disabled>
+            <span class="spinner"></span> Rendering in Progress...
+          </button>
+        {:else}
+          <button class="btn btn-secondary" on:click={() => handleRender(true)}>
+            ⚡ Render in Background
+          </button>
+          <button class="btn btn-accent" on:click={() => handleRender(false)}>
+            🎥 Start MP4 Render
+          </button>
+        {/if}
       </div>
     {/if}
   </div>
