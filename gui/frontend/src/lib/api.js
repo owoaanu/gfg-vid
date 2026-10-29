@@ -179,10 +179,36 @@ export async function renderMp4(episodeId, quality) {
   return { status: 'success', output_path: path };
 }
 
-export function getVideoStreamUrl(episodeId, mediaPath) {
+let cachedStreamPort = 0;
+
+export async function getStreamPort() {
+  if (cachedStreamPort > 0) return cachedStreamPort;
+  try {
+    const port = await invokeTauri('get_stream_port');
+    if (port && port > 0) {
+      cachedStreamPort = port;
+      await logToTerminal('INFO', `Native media streaming server active on 127.0.0.1:${port}`, 'STREAM');
+      return port;
+    }
+  } catch (err) {
+    console.warn('Failed to query native stream port:', err);
+  }
+  return 0;
+}
+
+export function getStreamPortSync() {
+  return cachedStreamPort;
+}
+
+export async function getVideoStreamUrl(episodeId, mediaPath) {
   if (!mediaPath) return '';
-  
-  // Tauri convertFileSrc resolver
+
+  const port = await getStreamPort();
+  if (port > 0) {
+    return `http://127.0.0.1:${port}/stream?path=${encodeURIComponent(mediaPath)}`;
+  }
+
+  // Tauri convertFileSrc fallback
   if (typeof window !== 'undefined') {
     if (window.__TAURI__?.core?.convertFileSrc) {
       try {

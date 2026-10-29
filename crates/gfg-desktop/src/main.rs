@@ -1,9 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod stream;
 
 fn main() {
     dotenvy::dotenv().ok();
+
+    // Start native HTTP Range streaming server on 127.0.0.1:0 for HTML5 Range requests
+    let _ = tauri::async_runtime::block_on(async {
+        stream::start_stream_server().await
+    });
 
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -21,6 +27,7 @@ fn main() {
             commands::ingest_episode,
             commands::log_client,
             commands::pick_file,
+            commands::get_stream_port,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

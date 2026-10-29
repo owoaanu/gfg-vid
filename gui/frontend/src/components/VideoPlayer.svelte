@@ -22,7 +22,26 @@
   let skipToastText = '';
   let skipToastTimer = null;
 
-  $: streamUrl = getVideoStreamUrl(episodeId, mediaPath);
+  let streamUrl = '';
+
+  $: {
+    if (mediaPath) {
+      getVideoStreamUrl(episodeId, mediaPath)
+        .then((url) => {
+          if (streamUrl !== url) {
+            streamUrl = url;
+            if (videoEl) {
+              videoEl.load();
+            }
+          }
+        })
+        .catch((err) => {
+          console.error('[VideoPlayer] Failed resolving stream URL:', err);
+        });
+    } else {
+      streamUrl = '';
+    }
+  }
 
   export function seek(timeSec) {
     if (videoEl) {
@@ -129,6 +148,11 @@
       on:play={() => isPlaying = true}
       on:pause={() => isPlaying = false}
       on:click={togglePlay}
+      on:error={() => {
+        if (videoEl?.error) {
+          console.error('[VideoPlayer] Media error code:', videoEl.error.code, videoEl.error.message);
+        }
+      }}
       preload="metadata"
       playsinline
     >

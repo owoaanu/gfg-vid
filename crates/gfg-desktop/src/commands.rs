@@ -696,4 +696,9 @@ pub fn pick_file(title: String, filter_ext: Vec<String>) -> Result<Option<String
     Err("No native file dialog tool found (zenity or kdialog). You can enter the path manually.".to_string())
 }
 
+#[tauri::command]
+pub fn get_stream_port() -> u16 {
+    crate::stream::get_stream_port()
+}
+
 
