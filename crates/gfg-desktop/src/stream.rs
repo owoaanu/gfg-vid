@@ -84,6 +84,20 @@ async fn handle_connection(mut stream: TcpStream, _addr: SocketAddr) -> Result<(
     let method = parts[0];
     let uri = parts[1];
 
+    // Handle CORS preflight OPTIONS request
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\n\
+                    Access-Control-Allow-Origin: *\r\n\
+                    Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+                    Access-Control-Allow-Headers: Range, Accept, Origin, Content-Type, Authorization\r\n\
+                    Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type\r\n\
+                    Access-Control-Max-Age: 86400\r\n\
+                    Connection: keep-alive\r\n\
+                    Content-Length: 0\r\n\r\n";
+        stream.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
+
     // Extract path query parameter
     let raw_path = if let Some(idx) = uri.find("path=") {
         let after = &uri[idx + 5..];
@@ -100,7 +114,13 @@ async fn handle_connection(mut stream: TcpStream, _addr: SocketAddr) -> Result<(
     let path = resolve_file_path(&decoded_path);
 
     if !path.exists() {
-        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nAccess-Control-Allow-Origin: *\r\n\r\nNot Found";
+        eprintln!("\x1b[1;31m[STREAM 404]\x1b[0m File not found on disk: {}", decoded_path);
+        let resp = "HTTP/1.1 404 Not Found\r\n\
+                    Content-Length: 9\r\n\
+                    Access-Control-Allow-Origin: *\r\n\
+                    Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+                    Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n\r\n\
+                    Not Found";
         stream.write_all(resp.as_bytes()).await?;
         return Ok(());
     }
@@ -134,6 +154,11 @@ async fn handle_connection(mut stream: TcpStream, _addr: SocketAddr) -> Result<(
             let end = end.min(file_len - 1);
             let chunk_size = end - start + 1;
 
+            println!(
+                "\x1b[1;36m[STREAM 206]\x1b[0m Range bytes {}-{}/{} ({}) -> {}",
+                start, end, file_len, path.file_name().and_then(|n| n.to_str()).unwrap_or("media"), content_type
+            );
+
             let header = format!(
                 "HTTP/1.1 206 Partial Content\r\n\
                  Content-Type: {}\r\n\
@@ -141,6 +166,9 @@ async fn handle_connection(mut stream: TcpStream, _addr: SocketAddr) -> Result<(
                  Content-Length: {}\r\n\
                  Accept-Ranges: bytes\r\n\
                  Access-Control-Allow-Origin: *\r\n\
+                 Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+                 Access-Control-Allow-Headers: Range, Accept, Origin, Content-Type\r\n\
+                 Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type\r\n\
                  Connection: keep-alive\r\n\r\n",
                 content_type, start, end, file_len, chunk_size
             );
@@ -159,12 +187,21 @@ async fn handle_connection(mut stream: TcpStream, _addr: SocketAddr) -> Result<(
     }
 
     // Default Full 200 response
+    println!(
+        "\x1b[1;32m[STREAM 200]\x1b[0m Full response ({} MB) -> {}",
+        file_len / (1024 * 1024),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("media")
+    );
+
     let header = format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
          Accept-Ranges: bytes\r\n\
          Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Range, Accept, Origin, Content-Type\r\n\
+         Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type\r\n\
          Connection: keep-alive\r\n\r\n",
         content_type, file_len
     );

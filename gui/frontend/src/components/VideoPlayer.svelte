@@ -28,11 +28,16 @@
     if (mediaPath) {
       getVideoStreamUrl(episodeId, mediaPath)
         .then((url) => {
-          if (streamUrl !== url) {
+          if (url && streamUrl !== url) {
             streamUrl = url;
-            if (videoEl) {
-              videoEl.load();
-            }
+            setTimeout(() => {
+              if (videoEl) {
+                if (videoEl.src !== url) {
+                  videoEl.src = url;
+                }
+                videoEl.load();
+              }
+            }, 10);
           }
         })
         .catch((err) => {
@@ -40,6 +45,10 @@
         });
     } else {
       streamUrl = '';
+      if (videoEl) {
+        videoEl.removeAttribute('src');
+        videoEl.load();
+      }
     }
   }
 
@@ -140,24 +149,24 @@
 <div class="player-wrapper">
   <div class="video-frame">
     <!-- Video Element -->
+    <!-- svelte-ignore a11y_media_has_caption -->
     <video
       bind:this={videoEl}
-      src={streamUrl}
+      src={streamUrl || undefined}
       on:timeupdate={handleTimeUpdate}
       on:loadedmetadata={handleLoadedMetadata}
       on:play={() => isPlaying = true}
       on:pause={() => isPlaying = false}
       on:click={togglePlay}
       on:error={() => {
+        if (!streamUrl) return;
         if (videoEl?.error) {
           console.error('[VideoPlayer] Media error code:', videoEl.error.code, videoEl.error.message);
         }
       }}
       preload="metadata"
       playsinline
-    >
-      <track kind="captions" />
-    </video>
+    ></video>
 
     <!-- Skip Toast Overlay -->
     {#if skipToastText}
