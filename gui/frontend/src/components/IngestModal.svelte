@@ -486,9 +486,8 @@
   }
 
   input[type="text"],
-  input[type="number"],
-  select {
-    background: rgba(0, 0, 0, 0.35);
+  input[type="number"] {
+    background: #0E1320;
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
     padding: 0.65rem 0.85rem;
@@ -497,6 +496,33 @@
     font-size: 0.9rem;
     outline: none;
     transition: all 0.2s ease;
+    color-scheme: dark;
+  }
+
+  select {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    background-color: #0E1320;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394A3B8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.85rem center;
+    background-size: 1rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 0.65rem 2.5rem 0.65rem 0.85rem;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 0.9rem;
+    outline: none;
+    cursor: pointer;
+    color-scheme: dark;
+    transition: all 0.2s ease;
+  }
+
+  select option {
+    background-color: #0E1320;
+    color: #F8FAFC;
   }
 
   input[type="text"]:focus,
