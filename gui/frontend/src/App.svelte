@@ -304,6 +304,12 @@
       </div>
     {/if}
 
+    {#if sessionData?.ai_warning}
+      <div class="health-warning-banner">
+        ⚠️ <strong>AI Analysis Notice:</strong> {sessionData.ai_warning}
+      </div>
+    {/if}
+
     {#if isLoading}
       <div class="loading-state">
         <div class="spinner-large"></div>

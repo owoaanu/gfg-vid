@@ -22,7 +22,13 @@ static COLON_SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("Valid speaker colon regex")
 });
 
-/// Detects consecutive repeated words (vocal stutters) like "the the" or "we we"
+const INTENTIONAL_REPEAT_WORDS: &[&str] = &[
+    "very", "so", "really", "many", "much", "amen", "yes", "no", "lord", "god", "pray", "thank",
+    "holy", "please", "more", "far", "long", "well", "good", "right", "now", "come", "go",
+];
+
+/// Detects accidental consecutive repeated words (vocal stutters) like "the the" or "we we",
+/// while ignoring deliberate rhetorical emphasis words like "very very" or "Amen. Amen."
 pub fn find_consecutive_repeated_word(text: &str) -> Option<String> {
     let words: Vec<&str> = text
         .split_whitespace()
@@ -32,6 +38,10 @@ pub fn find_consecutive_repeated_word(text: &str) -> Option<String> {
 
     for window in words.windows(2) {
         if window[0].eq_ignore_ascii_case(window[1]) {
+            let lower = window[0].to_ascii_lowercase();
+            if INTENTIONAL_REPEAT_WORDS.contains(&lower.as_str()) {
+                continue;
+            }
             return Some(format!("{} {}", window[0], window[1]));
         }
     }
@@ -252,16 +262,13 @@ pub fn detect_mechanical_cuts(
             let gap_duration = ((next_start - curr_end) * 1000.0).round() / 1000.0;
 
             if gap_duration >= min_silence_sec {
-                let prev_snip = if cues[i].text.len() > 30 {
-                    &cues[i].text[cues[i].text.len() - 30..]
+                let prev_chars: Vec<char> = cues[i].text.chars().collect();
+                let prev_snip: String = if prev_chars.len() > 30 {
+                    prev_chars[prev_chars.len() - 30..].iter().collect()
                 } else {
-                    &cues[i].text
+                    cues[i].text.clone()
                 };
-                let next_snip = if cues[i + 1].text.len() > 30 {
-                    &cues[i + 1].text[..30]
-                } else {
-                    &cues[i + 1].text
-                };
+                let next_snip: String = cues[i + 1].text.chars().take(30).collect();
 
                 cuts.push(CutSegment {
                     id: cut_id,
@@ -281,18 +288,20 @@ pub fn detect_mechanical_cuts(
         }
     }
 
-    // 2. Vocal stutters
+    // 2. Pure mechanical vocal stutters (short standalone stumbled cues only;
+    //    contextual restarts inside longer sentences are handled semantically by Gemini)
     if detect_stutters {
         for cue in cues {
             if let Some(repetition) = find_consecutive_repeated_word(&cue.text) {
-                if cue.duration_sec <= 4.0 {
+                let word_count = cue.text.split_whitespace().count();
+                if word_count <= 4 && cue.duration_sec <= 2.5 {
                     cuts.push(CutSegment {
                         id: cut_id,
                         start_sec: cue.start_sec,
                         end_sec: cue.end_sec,
                         duration_sec: cue.duration_sec,
                         category: CutCategory::Technical,
-                        reason: format!("Vocal stutter / word repetition ('{}')", repetition),
+                        reason: format!("Accidental vocal stutter ('{}')", repetition),
                         transcript_snippet: cue.text.clone(),
                         approved: true,
                     });

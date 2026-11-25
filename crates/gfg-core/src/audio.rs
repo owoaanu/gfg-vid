@@ -19,8 +19,11 @@ static SILENCE_END_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("Valid silence end regex")
 });
 
+// Only match pure standalone vocal hesitations mechanically.
+// Contextual phrases like "kind of", "sort of", "you know" are left to Gemini
+// so valid speech like "this kind of closeness" is never falsely cut.
 static FILLER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(um+|uh+|er+|ah+|you\s+know|kind\s+of|sort\s+of)\b")
+    Regex::new(r"(?i)\b(um+|uh+|uhm+|er+|erm+|ah+|hmm+)\b")
         .expect("Valid filler regex")
 });
 
@@ -131,8 +134,9 @@ impl AudioAnalyzer {
             }
 
             if !matches.is_empty() {
+                // Only mechanically cut cues that are almost exclusively vocal hesitation
                 let words: Vec<&str> = cue.text.split_whitespace().collect();
-                if words.len() <= 5 && cue.duration_sec <= 3.0 {
+                if words.len() <= 2 && cue.duration_sec <= 2.0 {
                     cuts.push(CutSegment {
                         id: cut_id,
                         start_sec: cue.start_sec,
@@ -140,7 +144,7 @@ impl AudioAnalyzer {
                         duration_sec: cue.duration_sec,
                         category: CutCategory::Technical,
                         reason: format!(
-                            "Conversational filler word / verbal tic ({})",
+                            "Standalone vocal hesitation ({})",
                             matches.join(", ")
                         ),
                         transcript_snippet: cue.text.clone(),
@@ -221,8 +225,9 @@ mod tests {
     fn test_detect_filler_words() {
         let analyzer = AudioAnalyzer::default();
         let cues = vec![
-            NormalizedCue::new(1, 10.0, 11.2, "".into(), "Um, you know...".into()),
-            NormalizedCue::new(2, 12.0, 18.0, "".into(), "Here is a very long sentence that happens to say like once.".into()),
+            NormalizedCue::new(1, 10.0, 11.2, "".into(), "Um, uh".into()),
+            NormalizedCue::new(2, 11.5, 13.0, "".into(), "this kind of closeness,".into()),
+            NormalizedCue::new(3, 14.0, 18.0, "".into(), "Here is a very long sentence that happens to say um once.".into()),
         ];
 
         let cuts = analyzer.detect_filler_words(&cues);

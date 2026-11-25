@@ -15,9 +15,11 @@
     min_silence_sec: 1.5,
     punch_in_zoom: true,
     loudnorm: true,
+    editorial_profile: 'gfg_convener_prayer',
     default_export_format: 'all',
     default_render_quality: 'draft',
     gemini_api_key: '',
+    gemini_model: 'gemini-flash-latest',
     groq_api_key: '',
     branding_template_svg: 'templates/lower_third_template.svg'
   };
@@ -247,6 +249,15 @@
             <span class="field-hint">Minimum silence duration to trigger a proposed cut.</span>
           </div>
 
+          <div class="form-group full-width">
+            <label for="setEditorialProfile">Editorial Boundary Profile</label>
+            <select id="setEditorialProfile" bind:value={settings.editorial_profile}>
+              <option value="gfg_convener_prayer">GFG Convener Prayer-to-Prayer (Start at Convener's Opening Prayer → End after Closing Prayer "Amen")</option>
+              <option value="general_webinar">General Webinar / Podcast (Trim pre-show/post-show dead air only)</option>
+            </select>
+            <span class="field-hint">Automatically trims moderator intros, chat roll-calls, screen-share setup, and post-prayer announcements while protecting intentional teaching repetition and prayers.</span>
+          </div>
+
           <div class="form-group full-width check-group">
             <label class="toggle-checkbox" for="setPunchInCheck">
               <input id="setPunchInCheck" type="checkbox" bind:checked={settings.punch_in_zoom} />
@@ -323,6 +334,20 @@
             </div>
             <span class="field-hint">
               Required for smart semantic editorial cuts, chapters, and short-form highlight selection. Stored locally on your machine.
+            </span>
+          </div>
+
+          <div class="form-group full-width">
+            <label for="setGeminiModel">Gemini Model (Default: Latest Flash)</label>
+            <input
+              id="setGeminiModel"
+              type="text"
+              placeholder="gemini-flash-latest"
+              bind:value={settings.gemini_model}
+              class="font-mono"
+            />
+            <span class="field-hint">
+              Defaults to <code>gemini-flash-latest</code> with automatic fallback to <code>gemini-3.8-flash</code> / <code>gemini-3.7-flash</code> on high demand.
             </span>
           </div>
 

@@ -16,6 +16,7 @@
   let videoFile = '';
   let vttFile = '';
   let editorialMode = 'descript_aggressive';
+  let editorialProfile = 'gfg_convener_prayer';
   let minSilenceSec = 1.5;
 
   let isSubmitting = false;
@@ -45,6 +46,7 @@
         if (cfg.default_speaker_name && !primarySpeaker) primarySpeaker = cfg.default_speaker_name;
         if (cfg.default_speaker_title && !primarySpeakerTitle) primarySpeakerTitle = cfg.default_speaker_title;
         if (cfg.min_silence_sec) minSilenceSec = cfg.min_silence_sec;
+        if (cfg.editorial_profile) editorialProfile = cfg.editorial_profile;
       }
     } catch (err) {
       console.warn('Failed loading app settings into IngestModal:', err);
@@ -187,6 +189,7 @@
         video_file: videoFile,
         vtt_file: vttFile.trim() ? vttFile.trim() : null,
         editorial_mode: editorialMode,
+        editorial_profile: editorialProfile,
         min_silence_sec: Number(minSilenceSec),
         skip_asset_generation: false,
         punch_in: true,
@@ -341,10 +344,18 @@
         </div>
 
         <!-- Pipeline Settings -->
+        <div class="form-group full-width">
+          <label for="ingestProfile">Editorial Boundary Profile</label>
+          <select id="ingestProfile" bind:value={editorialProfile}>
+            <option value="gfg_convener_prayer">GFG Convener Prayer-to-Prayer (Opening Prayer → Closing Prayer "Amen")</option>
+            <option value="general_webinar">General Webinar / Podcast (Trim pre-show/post-show only)</option>
+          </select>
+        </div>
+
         <div class="form-group flex-2">
           <label for="ingestMode">Editorial Mode</label>
           <select id="ingestMode" bind:value={editorialMode}>
-            <option value="descript_aggressive">Descript Aggressive (Tight cuts, stutters removed)</option>
+            <option value="descript_aggressive">Descript Aggressive (Slide fumbles, stumbles, chat waits)</option>
             <option value="standard">Standard (Moderate editorial trims)</option>
           </select>
         </div>

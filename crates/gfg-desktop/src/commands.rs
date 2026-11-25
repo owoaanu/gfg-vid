@@ -6,7 +6,9 @@ use tauri::Emitter;
 use gfg_core::assets::AssetGenerator;
 use gfg_core::audio::AudioAnalyzer;
 use gfg_core::config::ConfigManager;
-use gfg_core::gemini::GeminiAnalyzer;
+use gfg_core::gemini::{
+    GeminiAnalyzer, DEFAULT_GEMINI_MODEL, PROFILE_GFG_CONVENER_PRAYER,
+};
 use gfg_core::media::{
     extract_waveform_peaks, probe_media, resolve_ffmpeg_bin, resolve_ffprobe_bin, MediaInfo,
     WaveformData,
@@ -38,6 +40,7 @@ pub struct SessionResponse {
     pub metrics: ReviewMetrics,
     pub series_config: SeriesConfig,
     pub media_path: String,
+    pub ai_warning: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,6 +93,7 @@ pub fn get_session(episode_id: usize) -> Result<SessionResponse, String> {
         metrics,
         series_config,
         media_path,
+        ai_warning: None,
     })
 }
 
@@ -647,7 +651,7 @@ pub async fn generate_shorts(
 
     let shorts = detect_shorts_with_gemini(
         &gemini_key,
-        None,
+        Some(app_settings.gemini_model.as_str()),
         &retimed_cues,
         &state.title,
         count.unwrap_or(5),
@@ -826,7 +830,11 @@ pub struct IngestPayload {
     pub primary_speaker: Option<String>,
     pub primary_speaker_title: Option<String>,
     pub editorial_mode: Option<String>,
+    #[serde(default)]
+    pub editorial_profile: Option<String>,
     pub min_silence_sec: Option<f64>,
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1007,19 +1015,28 @@ pub async fn ingest_episode(
         cuts = audio_analyzer.reconcile_cuts(&cuts, &acoustic_silences, 1.0);
     }
 
-    // 4. Optional Gemini AI Semantic Editorial Analysis
+    // 4. Gemini AI Semantic Editorial & Convener Boundary Analysis
     let gemini_key = if !app_settings.gemini_api_key.trim().is_empty() {
         Some(app_settings.gemini_api_key.trim().to_string())
     } else {
         std::env::var("GEMINI_API_KEY").ok()
     };
-    let analyzer = GeminiAnalyzer::new(gemini_key, None, None);
+    let analyzer = GeminiAnalyzer::new(
+        gemini_key,
+        Some(app_settings.gemini_model.clone()),
+        None,
+    );
     let mut chapters = Vec::new();
     let mut speakers = Vec::new();
     let mut summary = String::new();
+    let mut ai_warning: Option<String> = None;
+
     let ed_mode = payload
         .editorial_mode
         .unwrap_or_else(|| "descript_aggressive".to_string());
+    let ed_profile = payload
+        .editorial_profile
+        .unwrap_or_else(|| app_settings.editorial_profile.clone());
     let series_name = payload
         .series_name
         .clone()
@@ -1027,29 +1044,46 @@ pub async fn ingest_episode(
 
     if analyzer.api_key.is_some() {
         emit_stage(
-            "Running Gemini AI Editorial Analysis...",
-            "Identifying technical glitches, repetitive retakes, chapters, and speaker introductions.",
+            &format!("Running Gemini AI Editorial Analysis ({})...", analyzer.model_name),
+            "Detecting Convener prayer-to-prayer boundaries, slide fumbles, stumbles, chapters, and speaker intros.",
         );
         let transcript = generate_editorial_transcript_text(&cues, true);
-        if let Ok(analysis) = analyzer
-            .analyze_transcript(
+        match analyzer
+            .analyze_transcript_with_profile(
                 payload.episode_id,
                 &transcript,
                 &series_name,
                 &payload.title,
                 &ed_mode,
+                &ed_profile,
+                total_duration,
                 Some(&cuts),
-                false,
+                payload.force.unwrap_or(false),
             )
             .await
         {
-            for sem_cut in analysis.cuts {
-                cuts.push(sem_cut);
+            Ok(analysis) => {
+                // `build_editorial_analysis` already merged mechanical cuts inside
+                // [content_start, content_end] and cleanly absorbed outer micro-cuts.
+                cuts = analysis.cuts;
+                chapters = analysis.chapters;
+                speakers = analysis.speakers;
+                summary = analysis.summary;
             }
-            chapters = analysis.chapters;
-            speakers = analysis.speakers;
-            summary = analysis.summary;
+            Err(e) => {
+                let msg = format!(
+                    "Gemini AI analysis failed (showing mechanical/acoustic cuts only): {}",
+                    e
+                );
+                eprintln!("[GEMINI WARNING] {}", msg);
+                ai_warning = Some(msg);
+            }
         }
+    } else {
+        ai_warning = Some(
+            "No Gemini API key configured in Studio Settings — only acoustic/mechanical cuts were detected."
+                .to_string(),
+        );
     }
 
     // Fallbacks if empty
@@ -1116,6 +1150,7 @@ pub async fn ingest_episode(
         metrics,
         series_config,
         media_path,
+        ai_warning,
     })
 }
 
@@ -1268,6 +1303,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_gemini_model() -> String {
+    DEFAULT_GEMINI_MODEL.to_string()
+}
+
+fn default_editorial_profile() -> String {
+    PROFILE_GFG_CONVENER_PRAYER.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub project_name: String,
@@ -1279,9 +1322,13 @@ pub struct AppSettings {
     pub punch_in_zoom: bool,
     #[serde(default = "default_true")]
     pub loudnorm: bool,
+    #[serde(default = "default_editorial_profile")]
+    pub editorial_profile: String,
     pub default_export_format: String,
     pub default_render_quality: String,
     pub gemini_api_key: String,
+    #[serde(default = "default_gemini_model")]
+    pub gemini_model: String,
     #[serde(default)]
     pub groq_api_key: String,
     pub branding_template_svg: String,
@@ -1300,9 +1347,11 @@ impl Default for AppSettings {
             min_silence_sec: 1.5,
             punch_in_zoom: true,
             loudnorm: true,
+            editorial_profile: default_editorial_profile(),
             default_export_format: "all".to_string(),
             default_render_quality: "draft".to_string(),
             gemini_api_key: key,
+            gemini_model: default_gemini_model(),
             groq_api_key: groq_key,
             branding_template_svg: "templates/lower_third_template.svg".to_string(),
         }

@@ -4,11 +4,25 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::models::{
     CutCategory, CutSegment, EditorialAnalysis, SpeakerIntro, YouTubeChapter,
 };
 use crate::vtt::{parse_timestamp_to_seconds, seconds_to_timestamp};
+
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-flash-latest";
+pub const GEMINI_FALLBACK_MODELS: &[&str] = &[
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+];
+
+pub const PROFILE_GFG_CONVENER_PRAYER: &str = "gfg_convener_prayer";
+pub const PROFILE_GENERAL_WEBINAR: &str = "general_webinar";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeminiCutItem {
@@ -36,11 +50,143 @@ pub struct GeminiSpeakerItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeminiEditorialResponse {
+    #[serde(default)]
     pub summary: String,
+    #[serde(default)]
+    pub content_start: Option<String>,
+    #[serde(default)]
+    pub content_end: Option<String>,
+    #[serde(default)]
+    pub content_start_reason: Option<String>,
+    #[serde(default)]
+    pub content_end_reason: Option<String>,
+    #[serde(default)]
     pub cuts: Vec<GeminiCutItem>,
+    #[serde(default)]
     pub chapters: Vec<GeminiChapterItem>,
     #[serde(default)]
     pub speakers: Vec<GeminiSpeakerItem>,
+}
+
+/// Calls Google Gemini REST API expecting a JSON text response, with hardened HTTP/1.1
+/// transport, transient retry backoff, and automatic model fallback across latest Flash models.
+pub async fn call_gemini_json(
+    api_key: &str,
+    primary_model: &str,
+    prompt: &str,
+    temperature: f64,
+) -> Result<String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(anyhow!(
+            "GEMINI_API_KEY is not set in environment or Studio Settings."
+        ));
+    }
+
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .user_agent("gfg-video-pipeline/0.1 (Rust; Desktop)")
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(180))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(0)
+        .build()?;
+
+    let mut candidate_models: Vec<String> = Vec::new();
+    let trimmed_primary = primary_model.trim();
+    if !trimmed_primary.is_empty() {
+        candidate_models.push(trimmed_primary.to_string());
+    }
+    if !candidate_models.iter().any(|m| m == DEFAULT_GEMINI_MODEL) {
+        candidate_models.push(DEFAULT_GEMINI_MODEL.to_string());
+    }
+    for fb in GEMINI_FALLBACK_MODELS {
+        if !candidate_models.iter().any(|m| m == fb) {
+            candidate_models.push((*fb).to_string());
+        }
+    }
+
+    let req_body = serde_json::json!({
+        "contents": [
+            {
+                "parts": [{ "text": prompt }]
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": temperature
+        }
+    });
+
+    let mut last_error = String::new();
+
+    for model in &candidate_models {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            model, key
+        );
+
+        for attempt in 1..=2 {
+            match client.post(&url).json(&req_body).send().await {
+                Ok(res) => {
+                    let status = res.status();
+                    let body = res.text().await.unwrap_or_default();
+                    if status.is_success() {
+                        let resp_json: Value = serde_json::from_str(&body).map_err(|e| {
+                            anyhow!("Failed to parse Gemini envelope JSON: {}", e)
+                        })?;
+                        if let Some(text) =
+                            resp_json["candidates"][0]["content"]["parts"][0]["text"].as_str()
+                        {
+                            return Ok(text.to_string());
+                        }
+                        last_error = format!(
+                            "Model '{}' returned no candidate text: {}",
+                            model,
+                            &body[..body.len().min(300)]
+                        );
+                        break;
+                    }
+
+                    let code = status.as_u16();
+                    last_error = format!(
+                        "Model '{}' failed ({}): {}",
+                        model,
+                        status,
+                        &body[..body.len().min(300)]
+                    );
+                    eprintln!("[GEMINI] Attempt {}/2 — {}", attempt, last_error);
+
+                    if code == 404 || code == 503 || code == 429 {
+                        // Deprecated, rate-limited, or temporarily congested model — move immediately to next fallback model
+                        break;
+                    }
+                    if status.is_server_error() && attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    if code == 400 || code == 401 || code == 403 {
+                        return Err(anyhow!("Gemini API error ({}): {}", status, body));
+                    }
+                    break;
+                }
+                Err(e) => {
+                    last_error = format!("Model '{}' network error: {}", model, e);
+                    eprintln!("[GEMINI] Attempt {}/2 — {}", attempt, last_error);
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "All Gemini models failed. Last error: {}",
+        last_error
+    ))
 }
 
 pub struct GeminiAnalyzer {
@@ -53,7 +199,9 @@ impl Default for GeminiAnalyzer {
     fn default() -> Self {
         let api_key = std::env::var("GEMINI_API_KEY").ok();
         let model_name = std::env::var("GEMINI_MODEL")
-            .unwrap_or_else(|_| "gemini-2.5-flash".to_string());
+            .ok()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
         Self {
             api_key,
             model_name,
@@ -63,11 +211,18 @@ impl Default for GeminiAnalyzer {
 }
 
 impl GeminiAnalyzer {
-    pub fn new(api_key: Option<String>, model_name: Option<String>, cache_dir: Option<PathBuf>) -> Self {
-        let key = api_key.or_else(|| std::env::var("GEMINI_API_KEY").ok());
+    pub fn new(
+        api_key: Option<String>,
+        model_name: Option<String>,
+        cache_dir: Option<PathBuf>,
+    ) -> Self {
+        let key = api_key
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| std::env::var("GEMINI_API_KEY").ok());
         let model = model_name
-            .or_else(|| std::env::var("GEMINI_MODEL").ok())
-            .unwrap_or_else(|| "gemini-2.5-flash".to_string());
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| std::env::var("GEMINI_MODEL").ok().filter(|m| !m.trim().is_empty()))
+            .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
         let dir = cache_dir.unwrap_or_else(|| PathBuf::from("cache/episodes"));
         Self {
             api_key: key,
@@ -77,9 +232,12 @@ impl GeminiAnalyzer {
     }
 
     pub fn get_cache_path(&self, episode_id: usize) -> PathBuf {
-        self.cache_dir.join(format!("ep_{:02}_analysis.json", episode_id))
+        self.cache_dir
+            .join(format!("ep_{:02}_analysis.json", episode_id))
     }
 
+    /// Backwards-compatible wrapper using the default GFG Convener Prayer-to-Prayer profile.
+    #[allow(clippy::too_many_arguments)]
     pub async fn analyze_transcript(
         &self,
         episode_id: usize,
@@ -90,10 +248,43 @@ impl GeminiAnalyzer {
         mechanical_cuts: Option<&[CutSegment]>,
         force_refresh: bool,
     ) -> Result<EditorialAnalysis> {
+        self.analyze_transcript_with_profile(
+            episode_id,
+            formatted_transcript,
+            series_title,
+            episode_title,
+            editorial_mode,
+            PROFILE_GFG_CONVENER_PRAYER,
+            0.0,
+            mechanical_cuts,
+            force_refresh,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn analyze_transcript_with_profile(
+        &self,
+        episode_id: usize,
+        formatted_transcript: &str,
+        series_title: &str,
+        episode_title: &str,
+        editorial_mode: &str,
+        editorial_profile: &str,
+        total_duration_sec: f64,
+        mechanical_cuts: Option<&[CutSegment]>,
+        force_refresh: bool,
+    ) -> Result<EditorialAnalysis> {
         let cache_path = self.get_cache_path(episode_id);
 
         let mut hasher = Sha256::new();
-        hasher.update(format!("{}_{}", formatted_transcript, editorial_mode).as_bytes());
+        hasher.update(
+            format!(
+                "v2_{}_{}_{}",
+                formatted_transcript, editorial_mode, editorial_profile
+            )
+            .as_bytes(),
+        );
         let current_hash = format!("{:x}", hasher.finalize());
 
         // Check cache
@@ -111,200 +302,438 @@ impl GeminiAnalyzer {
             }
         }
 
-        let key = self
-            .api_key
-            .as_deref()
-            .ok_or_else(|| anyhow!("GEMINI_API_KEY is not set in environment or configuration."))?;
+        let key = self.api_key.as_deref().ok_or_else(|| {
+            anyhow!("GEMINI_API_KEY is not set in environment or Studio Settings.")
+        })?;
 
-        let aggressive_instructions = if editorial_mode == "descript_aggressive" {
-            r#"
-   - AGGRESSIVE DESCRIPT-STYLE PRUNING:
-     * Be exceptionally thorough and tight. Identify all filler hesitations, 'um', 'uh', 'you know', 'now let me see'.
-     * Trim rhetorical restarts where the speaker restarts a sentence or stumbles over words.
-     * Trim dead air, slide navigation delays, and conversational pauses where the speaker searches for words.
-     * Cut administrative invites (e.g. asking people to snap slides, checking chat, waiting for lobby attendees).
-     * Aim to make the presentation punchy, broadcast-ready, and fast-paced like an edited YouTube masterclass.
-            "#
-        } else {
-            ""
-        };
+        let prompt = build_editorial_prompt(
+            formatted_transcript,
+            series_title,
+            episode_title,
+            editorial_mode,
+            editorial_profile,
+        );
 
-        let prompt = format!(
-            r#"You are a principal video editor and broadcast producer preparing an enterprise-grade YouTube episode.
+        let text_content = call_gemini_json(key, &self.model_name, &prompt, 0.15).await?;
+        let raw_parsed: GeminiEditorialResponse = serde_json::from_str(&text_content)
+            .map_err(|e| anyhow!("Failed to parse Gemini editorial JSON: {} — raw: {}", e, &text_content[..text_content.len().min(300)]))?;
+
+        let analysis = build_editorial_analysis(
+            raw_parsed,
+            editorial_profile,
+            total_duration_sec,
+            mechanical_cuts,
+        );
+
+        // Save to disk cache
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let cache_payload = serde_json::json!({
+            "episode_id": episode_id,
+            "transcript_hash": current_hash,
+            "editorial_mode": editorial_mode,
+            "editorial_profile": editorial_profile,
+            "analysis": analysis,
+        });
+        let _ = fs::write(&cache_path, serde_json::to_string_pretty(&cache_payload)?);
+
+        Ok(analysis)
+    }
+}
+
+pub fn build_editorial_prompt(
+    formatted_transcript: &str,
+    series_title: &str,
+    episode_title: &str,
+    editorial_mode: &str,
+    editorial_profile: &str,
+) -> String {
+    let boundary_rules = if editorial_profile == PROFILE_GFG_CONVENER_PRAYER {
+        r#"
+=== STEP 1: IDENTIFY THE CONVENER'S TEACHING WINDOW (`content_start` to `content_end`) ===
+This webinar features a main teacher / Convener (often Dr. Joseph Mayaki). Sometimes a moderator/facilitator opens the call first; sometimes the Convener starts the call directly himself.
+
+1. `content_start` (WHERE THE KEPT EPISODE MUST BEGIN):
+   - Target the EXACT start timestamp of the **Convener's own opening prayer** right before he begins teaching the episode (e.g., "Before we start, let's pray. Father...", "Welcome to today. Let us pray. Father...").
+   - CRITICAL DISTINCTION: Many recordings have TWO opening prayers:
+     * A **Moderator's prayer** near the very start (praying in 3rd person "for the speaker/teacher/servant you will use tonight"), followed by welcoming people in chat ("joining from Edo State..."), reading names, or handing over to the Convener. -> DO NOT start at the moderator's prayer! Everything before the Convener's own opening prayer (moderator intro, moderator prayer, chat roll-call, muted mic checks, screen-sharing fumbles, pre-prayer WhatsApp/table-of-contents housekeeping) must be BEFORE `content_start` so it gets trimmed cleanly.
+     * The **Convener's own opening prayer** right after he finishes setting up his slides/mic and immediately before he dives into the episode's lesson. -> THIS is `content_start`!
+   - EDGE CASE (Late Recording Start): If the recording started AFTER the opening prayer (no Convener opening prayer exists in the first 35% of the transcript), set `content_start` to the exact timestamp where the Convener cleanly begins introducing today's episode topic (after any initial tech/connection apology).
+
+2. `content_end` (WHERE THE KEPT EPISODE MUST END):
+   - Target the EXACT end timestamp right after `"Amen"` of the **Convener's closing prayer** at the end of his teaching/declarations (e.g., "Thank you for your attention, let us pray... In Jesus' name we pray. Amen.").
+   - Everything AFTER that `"Amen"` (post-prayer announcements about the website/Ask Dr. Mayaki box, WhatsApp channel, email registration, study notes, thanking attendees, "over to you", and moderator wrap-up) must be AFTER `content_end` so it gets trimmed cleanly.
+   - EDGE CASE (No Convener Closing Prayer): If the Convener ends his lesson without leading a closing prayer (e.g., says "thank you for your attention", takes Q&A, hands over to a moderator who later prays), set `content_end` right after the Convener's final teaching closing remark BEFORE Q&A/announcements/moderator handover.
+"#
+    } else {
+        r#"
+=== STEP 1: IDENTIFY CLEAN START & END BOUNDARIES (`content_start` to `content_end`) ===
+- Set `content_start` to the beginning of the main presentation (skipping pre-show dead air, "this call is now being recorded", mic checks, and waiting-room small talk).
+- Set `content_end` to the clean end of the presentation (skipping post-show logistics and awkward goodbye chatter).
+"#
+    };
+
+    let mode_rules = if editorial_mode == "descript_aggressive" {
+        r#"
+- AGGRESSIVE POLISH MODE: Be thorough and surgical inside `[content_start, content_end]`. Catch every screen/slide navigation fumble, accidental word restart, standalone filler hesitation, and dead chat-waiting loop.
+"#
+    } else {
+        r#"
+- STANDARD MODE: Inside `[content_start, content_end]`, focus on clear technical glitches, slide/mic fumbles, major accidental restarts, and dead chat-waiting loops without over-cutting natural conversational pacing.
+"#
+    };
+
+    format!(
+        r#"You are a senior broadcast video editor preparing a clean, high-retention YouTube teaching episode.
 Series: "{series_title}"
 Episode: "{episode_title}"
-Editing Style: {}
+Editing Style: {mode}
+Editorial Profile: {profile}
+{boundary_rules}
+=== STEP 2: SURGICAL CUTS INSIDE `[content_start, content_end]` ONLY ===
+Do NOT output micro-cuts before `content_start` or after `content_end` (those outer regions are trimmed automatically using `content_start` and `content_end`).
+Inside `[content_start, content_end]`, return ONLY genuine cuts:
 
-Analyze the following timestamped Google Meet transcript with high editorial precision.
+A. MUST CUT (`category: "TECHNICAL"`):
+   1. Slide / screen / camera / mic fumbles & navigation delays:
+      - e.g. "I'm trying to share my screen", "can you see my screen?", "let me navigate back to my first slide", "sorry, is my video on?", "your mic is muted", "I lost control of my slide", "hold on, let me open the next slide", "this call is now being recorded".
+   2. Accidental stumbles, word-searching & abandoned false starts:
+      - Where the speaker mistakenly repeats/mispronounces a word, forgets a word mid-sentence, or abandons a broken sentence to restart cleanly (e.g., "third... what is that term now?", "you live, you leave your father", "I'd like to make this— I'd like you to...").
+      - Cut ONLY the stumbled/abandoned false-start fragment, keeping the clean corrected delivery!
+   3. Standalone vocal filler hesitations ("um", "uh", "now let me see") and prolonged dead air (`[DEAD AIR / SILENCE]`) that breaks flow.
 
-Your objectives:
-1. Identify all segments that should be CUT out of the final video:
-   - TECHNICAL cuts:
-     * Dead air and prolonged silence gaps (> 1.5 seconds).
-     * Audio glitches, speaker being muted, stutters, throat-clearing, or false starts.
-     * Screen sharing fumbles (e.g. "Can you see my screen?", "Wait, wrong window").
-   - SEMANTIC cuts:
-     * Tangents completely off-topic from the core webinar subject.
-     * Repetitive circular explanations, verbal padding, or filler phrases.
-     * Administrative pre-webinar small talk.
-{aggressive_instructions}
+B. MUST CUT (`category: "SEMANTIC"`):
+   1. Waiting for live chat responses / dead-interaction loops:
+      - e.g. "Do we have any response?", "No response yet, sir", "Okay, let me see if there is at least one response", "Still waiting...", dead pauses while checking chat.
+      - KEEP the Convener's original question AND his teaching follow-up — cut ONLY the waiting/no-response filler in between!
+   2. Mid-lesson technical/administrative interruptions:
+      - e.g. "please mute your mic", "I got a signal that people might be removed", "someone is trying to join the lobby".
 
-2. Generate YouTube Chapters:
-   - Provide clean, engaging chapter markers covering key conceptual shifts.
-   - The first chapter MUST start at 00:00:00.
+C. STRICT PROTECT LIST — NEVER CUT THESE:
+   1. **Deliberate rhetorical emphasis & teaching repetition**: Teachers intentionally repeat key thesis lines, slide titles, acronyms, or reflection questions twice so viewers can absorb or write them down (e.g., repeating "Friendship should broaden perspective before feelings narrow your world" twice, or "Favor and beauty. Favor and beauty.", or "What environment have I kept too close?"). NEVER cut intentional emphasis!
+   2. **Intentional prayer cadence / anaphora**: e.g., "Give them the courage to come out. Give them the power to come out. Give them the grace to come out." NEVER cut prayer lines!
+   3. **Natural English idioms**: NEVER cut normal phrases like "this kind of closeness", "sort of person", "you know what the Bible says", "very, very important".
+   4. **The Convener's opening prayer and closing prayer themselves**: Keep them completely intact!
+{mode_rules}
+=== STEP 3: CHAPTERS, SPEAKERS & SUMMARY ===
+- Generate clean, descriptive YouTube chapters strictly INSIDE `[content_start, content_end]`. The first chapter's `timecode` MUST equal `content_start` (e.g., "Opening Prayer & Introduction").
+- Detect speaker introductions (especially the main Convener) with timestamp inside `[content_start, content_end]`.
+- Provide a concise 2-3 sentence summary of the teaching.
 
-3. Detect Speaker Introductions:
-   - Identify when the primary presenter and any co-hosts/guests introduce themselves or begin speaking.
-   - Note the timestamp for scheduling their lower-third graphic.
-
-4. Provide an executive summary of the episode content.
-
-Format your response strictly as a JSON object matching this schema:
+Return STRICT JSON matching this schema:
 {{
-  "summary": "Executive summary...",
+  "summary": "Concise 2-3 sentence summary of the core teaching...",
+  "content_start": "00:10:45.025",
+  "content_start_reason": "Convener begins his opening prayer right before the lesson",
+  "content_end": "00:39:35.000",
+  "content_end_reason": "End of Convener's closing prayer ('Amen') before WhatsApp/registration announcements",
   "cuts": [
     {{
-      "start": "00:01:23.456",
-      "end": "00:01:30.000",
-      "category": "TECHNICAL or SEMANTIC",
-      "reason": "Clear explanation",
-      "context_snippet": "Quote..."
+      "start": "00:24:22.000",
+      "end": "00:25:12.000",
+      "category": "SEMANTIC",
+      "reason": "Waiting for live chat responses ('No response yet, sir... Still waiting')",
+      "context_snippet": "Do we have any response? No response yet, sir..."
     }}
   ],
   "chapters": [
-    {{ "timecode": "00:00:00", "title": "Introduction" }}
+    {{ "timecode": "00:10:45", "title": "Opening Prayer & Introduction" }}
   ],
   "speakers": [
-    {{ "name": "Speaker Name", "title": "Role/Title", "intro_timecode": "00:00:15" }}
+    {{ "name": "Dr. Joseph Mayaki", "title": "Convener, GFG", "intro_timecode": "00:10:53" }}
   ]
 }}
 
 Transcript:
 {formatted_transcript}
 "#,
-            editorial_mode.to_uppercase()
-        );
+        mode = editorial_mode.to_uppercase(),
+        profile = editorial_profile,
+    )
+}
 
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            self.model_name, key
-        );
+/// Converts Gemini's parsed editorial response + mechanical cuts into a clean,
+/// de-duplicated, boundary-aware `EditorialAnalysis`.
+pub fn build_editorial_analysis(
+    raw_parsed: GeminiEditorialResponse,
+    editorial_profile: &str,
+    total_duration_sec: f64,
+    mechanical_cuts: Option<&[CutSegment]>,
+) -> EditorialAnalysis {
+    let mut cuts: Vec<CutSegment> = Vec::new();
 
-        let req_body = serde_json::json!({
-            "contents": [
-                {
-                    "parts": [{ "text": prompt }]
-                }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": 0.2
+    // 1. Parse optional outer content boundaries (`content_start` -> `content_end`)
+    let content_start_sec = raw_parsed
+        .content_start
+        .as_deref()
+        .and_then(|s| parse_timestamp_to_seconds(s).ok())
+        .map(|s| s.max(0.0));
+
+    let content_end_sec = raw_parsed
+        .content_end
+        .as_deref()
+        .and_then(|s| parse_timestamp_to_seconds(s).ok())
+        .map(|e| {
+            if total_duration_sec > 0.0 {
+                e.min(total_duration_sec)
+            } else {
+                e
             }
         });
 
-        let client = reqwest::Client::new();
-        let res = client.post(&url).json(&req_body).send().await?;
+    let valid_window = match (content_start_sec, content_end_sec) {
+        (Some(s), Some(e)) if e > s + 30.0 => Some((s, e)),
+        (Some(s), None) if total_duration_sec == 0.0 || total_duration_sec > s + 30.0 => {
+            Some((s, total_duration_sec))
+        }
+        (None, Some(e)) if e > 30.0 => Some((0.0, e)),
+        _ => None,
+    };
 
-        if !res.status().is_success() {
-            let err_text = res.text().await.unwrap_or_default();
-            return Err(anyhow!("Gemini API error ({}): {}", err_text, err_text));
+    if let Some((win_start, win_end)) = valid_window {
+        if win_start >= 1.5 {
+            let reason = raw_parsed
+                .content_start_reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+                .map(|r| format!("Opening Trim — {}", r.trim()))
+                .unwrap_or_else(|| {
+                    if editorial_profile == PROFILE_GFG_CONVENER_PRAYER {
+                        "Opening Trim — Pre-teaching intro, moderator welcome & setup before Convener's opening prayer".to_string()
+                    } else {
+                        "Opening Trim — Pre-show setup & intro".to_string()
+                    }
+                });
+            cuts.push(CutSegment {
+                id: 0,
+                start_sec: 0.0,
+                end_sec: (win_start * 1000.0).round() / 1000.0,
+                duration_sec: (win_start * 1000.0).round() / 1000.0,
+                category: CutCategory::Technical,
+                reason,
+                transcript_snippet: format!(
+                    "[TRIM INTRO 00:00:00 → {}]",
+                    seconds_to_timestamp(win_start, false)
+                ),
+                approved: true,
+            });
         }
 
-        let resp_json: Value = res.json().await?;
-        let text_content = resp_json["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing text in Gemini response"))?;
-
-        let raw_parsed: GeminiEditorialResponse = serde_json::from_str(text_content)?;
-
-        // Map cuts
-        let mut cuts: Vec<CutSegment> = Vec::new();
-        for (idx, c) in raw_parsed.cuts.into_iter().enumerate() {
-            if let (Ok(start_sec), Ok(end_sec)) = (
-                parse_timestamp_to_seconds(&c.start),
-                parse_timestamp_to_seconds(&c.end),
-            ) {
-                let duration_sec = ((end_sec - start_sec).max(0.0) * 1000.0).round() / 1000.0;
-                let category = if c.category.to_uppercase() == "TECHNICAL" {
-                    CutCategory::Technical
-                } else {
-                    CutCategory::Semantic
-                };
-
-                cuts.push(CutSegment {
-                    id: idx + 1,
-                    start_sec,
-                    end_sec,
-                    duration_sec,
-                    category,
-                    reason: c.reason,
-                    transcript_snippet: c.context_snippet,
-                    approved: true,
+        if total_duration_sec > 0.0 && (total_duration_sec - win_end) >= 1.5 {
+            let dur = ((total_duration_sec - win_end) * 1000.0).round() / 1000.0;
+            let reason = raw_parsed
+                .content_end_reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+                .map(|r| format!("Closing Trim — {}", r.trim()))
+                .unwrap_or_else(|| {
+                    if editorial_profile == PROFILE_GFG_CONVENER_PRAYER {
+                        "Closing Trim — Post-prayer announcements, housekeeping & moderator wrap-up".to_string()
+                    } else {
+                        "Closing Trim — Post-session announcements & outro".to_string()
+                    }
                 });
+            cuts.push(CutSegment {
+                id: 0,
+                start_sec: (win_end * 1000.0).round() / 1000.0,
+                end_sec: (total_duration_sec * 1000.0).round() / 1000.0,
+                duration_sec: dur,
+                category: CutCategory::Semantic,
+                reason,
+                transcript_snippet: format!(
+                    "[TRIM OUTRO {} → {}]",
+                    seconds_to_timestamp(win_end, false),
+                    seconds_to_timestamp(total_duration_sec, false)
+                ),
+                approved: true,
+            });
+        }
+    }
+
+    let is_inside_outer_trim = |start: f64, end: f64| -> bool {
+        if let Some((win_start, win_end)) = valid_window {
+            if win_start >= 1.5 && end <= win_start + 0.5 {
+                return true;
+            }
+            if total_duration_sec > 0.0
+                && (total_duration_sec - win_end) >= 1.5
+                && start >= win_end - 0.5
+            {
+                return true;
             }
         }
+        false
+    };
 
-        // Merge mechanical cuts
-        if let Some(mechs) = mechanical_cuts {
-            for m in mechs {
-                let is_covered = cuts.iter().any(|c| {
-                    (c.start_sec <= m.start_sec && c.end_sec >= m.end_sec)
-                        || ((c.start_sec - m.start_sec).abs() < 1.0
-                            && (c.end_sec - m.end_sec).abs() < 1.0)
-                });
-                if !is_covered {
-                    cuts.push(m.clone());
-                }
+    // 2. Add Gemini's inner cuts (skipping any redundant cuts already covered by outer trims)
+    for c in raw_parsed.cuts {
+        if let (Ok(start_sec), Ok(end_sec)) = (
+            parse_timestamp_to_seconds(&c.start),
+            parse_timestamp_to_seconds(&c.end),
+        ) {
+            if end_sec <= start_sec || is_inside_outer_trim(start_sec, end_sec) {
+                continue;
+            }
+            let duration_sec = ((end_sec - start_sec).max(0.0) * 1000.0).round() / 1000.0;
+            let category = if c.category.to_uppercase() == "TECHNICAL" {
+                CutCategory::Technical
+            } else {
+                CutCategory::Semantic
+            };
+
+            cuts.push(CutSegment {
+                id: 0,
+                start_sec,
+                end_sec,
+                duration_sec,
+                category,
+                reason: c.reason,
+                transcript_snippet: c.context_snippet,
+                approved: true,
+            });
+        }
+    }
+
+    // 3. Merge mechanical/acoustic cuts ONLY inside the active content window
+    if let Some(mechs) = mechanical_cuts {
+        for m in mechs {
+            if is_inside_outer_trim(m.start_sec, m.end_sec) {
+                continue;
+            }
+            let is_covered = cuts.iter().any(|c| {
+                (c.start_sec <= m.start_sec && c.end_sec >= m.end_sec)
+                    || ((c.start_sec - m.start_sec).abs() < 1.0
+                        && (c.end_sec - m.end_sec).abs() < 1.0)
+            });
+            if !is_covered {
+                cuts.push(m.clone());
             }
         }
+    }
 
-        cuts.sort_by(|a, b| a.start_sec.partial_cmp(&b.start_sec).unwrap_or(std::cmp::Ordering::Equal));
-        for (i, c) in cuts.iter_mut().enumerate() {
-            c.id = i + 1;
+    // Sort chronologically & re-index
+    cuts.sort_by(|a, b| {
+        a.start_sec
+            .partial_cmp(&b.start_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (idx, c) in cuts.iter_mut().enumerate() {
+        c.id = idx + 1;
+    }
+
+    // 4. Map chapters
+    let mut chapters: Vec<YouTubeChapter> = Vec::new();
+    for ch in raw_parsed.chapters {
+        if let Ok(sec) = parse_timestamp_to_seconds(&ch.timecode) {
+            chapters.push(YouTubeChapter {
+                time_str: seconds_to_timestamp(sec, false),
+                seconds: sec,
+                title: ch.title,
+            });
         }
+    }
+    chapters.sort_by(|a, b| {
+        a.seconds
+            .partial_cmp(&b.seconds)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
-        // Map chapters
-        let mut chapters: Vec<YouTubeChapter> = Vec::new();
-        for ch in raw_parsed.chapters {
-            if let Ok(ch_sec) = parse_timestamp_to_seconds(&ch.timecode) {
-                chapters.push(YouTubeChapter {
-                    time_str: seconds_to_timestamp(ch_sec, false),
-                    seconds: ch_sec,
-                    title: ch.title,
-                });
-            }
-        }
+    // 5. Map speakers
+    let mut speakers: Vec<SpeakerIntro> = Vec::new();
+    for sp in raw_parsed.speakers {
+        let sec = parse_timestamp_to_seconds(&sp.intro_timecode).unwrap_or(10.0);
+        speakers.push(SpeakerIntro {
+            speaker_name: sp.name,
+            speaker_title: sp.title,
+            timestamp_sec: sec,
+            duration_sec: 6.0,
+        });
+    }
 
-        // Map speakers
-        let mut speakers: Vec<SpeakerIntro> = Vec::new();
-        for sp in raw_parsed.speakers {
-            if let Ok(ts_sec) = parse_timestamp_to_seconds(&sp.intro_timecode) {
-                speakers.push(SpeakerIntro {
-                    speaker_name: sp.name,
-                    speaker_title: sp.title,
-                    timestamp_sec: ts_sec,
-                    duration_sec: 6.0,
-                });
-            }
-        }
+    EditorialAnalysis {
+        cuts,
+        chapters,
+        summary: raw_parsed.summary,
+        speakers,
+    }
+}
 
-        let analysis = EditorialAnalysis {
-            cuts,
-            chapters,
-            summary: raw_parsed.summary,
-            speakers,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_boundary_trims_absorb_outer_mechanical_cuts() {
+        let raw = GeminiEditorialResponse {
+            summary: "Teaching on healthy friendship".into(),
+            content_start: Some("00:10:45.000".into()),
+            content_end: Some("00:39:35.000".into()),
+            content_start_reason: Some("Convener opening prayer".into()),
+            content_end_reason: Some("Convener closing prayer Amen".into()),
+            cuts: vec![GeminiCutItem {
+                start: "00:24:22.000".into(),
+                end: "00:25:12.000".into(),
+                category: "SEMANTIC".into(),
+                reason: "Waiting for chat responses".into(),
+                context_snippet: "No response yet".into(),
+            }],
+            chapters: vec![GeminiChapterItem {
+                timecode: "00:10:45".into(),
+                title: "Opening Prayer".into(),
+            }],
+            speakers: vec![],
         };
 
-        // Cache result
-        if let Some(parent) = cache_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let cache_payload = serde_json::json!({
-            "transcript_hash": current_hash,
-            "analysis": analysis
-        });
-        fs::write(&cache_path, serde_json::to_string_pretty(&cache_payload)?)?;
+        let mechs = vec![
+            CutSegment {
+                id: 1,
+                start_sec: 120.0,
+                end_sec: 135.0,
+                duration_sec: 15.0,
+                category: CutCategory::Technical,
+                reason: "Intro silence".into(),
+                transcript_snippet: "".into(),
+                approved: true,
+            },
+            CutSegment {
+                id: 2,
+                start_sec: 1000.0,
+                end_sec: 1004.0,
+                duration_sec: 4.0,
+                category: CutCategory::Technical,
+                reason: "Mid-lesson silence".into(),
+                transcript_snippet: "".into(),
+                approved: true,
+            },
+            CutSegment {
+                id: 3,
+                start_sec: 2400.0,
+                end_sec: 2410.0,
+                duration_sec: 10.0,
+                category: CutCategory::Technical,
+                reason: "Outro silence".into(),
+                transcript_snippet: "".into(),
+                approved: true,
+            },
+        ];
 
-        Ok(analysis)
+        let analysis = build_editorial_analysis(
+            raw,
+            PROFILE_GFG_CONVENER_PRAYER,
+            2450.0,
+            Some(&mechs),
+        );
+
+        // Expect: 1 Opening Trim (0..645), 1 Mid-lesson silence (1000..1004),
+        // 1 Semantic chat wait (1462..1512), 1 Closing Trim (2375..2450).
+        // Intro silence (120..135) and outro silence (2400..2410) are cleanly absorbed!
+        assert_eq!(analysis.cuts.len(), 4);
+        assert_eq!(analysis.cuts[0].start_sec, 0.0);
+        assert_eq!(analysis.cuts[0].end_sec, 645.0);
+        assert_eq!(analysis.cuts[1].start_sec, 1000.0);
+        assert_eq!(analysis.cuts[2].start_sec, 1462.0);
+        assert_eq!(analysis.cuts[3].start_sec, 2375.0);
+        assert_eq!(analysis.cuts[3].end_sec, 2450.0);
     }
 }

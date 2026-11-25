@@ -1,11 +1,11 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
+use crate::gemini::{call_gemini_json, DEFAULT_GEMINI_MODEL};
 use crate::media::apply_no_window;
 use crate::models::ShortClip;
 use crate::render::escape_ffmpeg_filter_path;
@@ -163,8 +163,8 @@ pub async fn detect_shorts_with_gemini(
     let model = model_name
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
-        .or_else(|| std::env::var("GEMINI_MODEL").ok())
-        .unwrap_or_else(|| "gemini-2.5-flash".to_string());
+        .or_else(|| std::env::var("GEMINI_MODEL").ok().filter(|m| !m.trim().is_empty()))
+        .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
 
     let max_edited_sec = retimed_cues.last().map(|c| c.end_sec).unwrap_or(0.0);
     let count = target_count.clamp(1, 10);
@@ -203,37 +203,8 @@ Cleaned Post-Cut Transcript:
 "#
     );
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        model,
-        api_key.trim()
-    );
-
-    let req_body = serde_json::json!({
-        "contents": [{ "parts": [{ "text": prompt }] }],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "temperature": 0.3
-        }
-    });
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()?;
-    let res = client.post(&url).json(&req_body).send().await?;
-
-    if !res.status().is_success() {
-        let status = res.status();
-        let err_text = res.text().await.unwrap_or_default();
-        return Err(anyhow!("Gemini Shorts API error ({}): {}", status, err_text));
-    }
-
-    let resp_json: Value = res.json().await?;
-    let text_content = resp_json["candidates"][0]["content"]["parts"][0]["text"]
-        .as_str()
-        .ok_or_else(|| anyhow!("Missing text in Gemini Shorts response"))?;
-
-    let parsed: GeminiShortsResponse = serde_json::from_str(text_content)?;
+    let text_content = call_gemini_json(api_key, &model, &prompt, 0.3).await?;
+    let parsed: GeminiShortsResponse = serde_json::from_str(&text_content)?;
 
     let mut shorts = Vec::new();
     for item in parsed.shorts {
