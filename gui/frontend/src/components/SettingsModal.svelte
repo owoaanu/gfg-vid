@@ -14,6 +14,7 @@
     default_padding_sec: 0.25,
     min_silence_sec: 1.5,
     punch_in_zoom: true,
+    loudnorm: true,
     default_export_format: 'all',
     default_render_quality: 'draft',
     gemini_api_key: '',
@@ -248,8 +249,18 @@
             <label class="toggle-checkbox" for="setPunchInCheck">
               <input id="setPunchInCheck" type="checkbox" bind:checked={settings.punch_in_zoom} />
               <div>
-                <span class="check-title">Default to Alternating 110% Punch-In Zoom Cuts</span>
+                <span class="check-title">Default to Alternating 112% Punch-In Zoom Cuts</span>
                 <p class="check-desc">Automatically enables Descript-style camera zoom switches on consecutive jump cuts.</p>
+              </div>
+            </label>
+          </div>
+
+          <div class="form-group full-width check-group">
+            <label class="toggle-checkbox" for="setLoudnormCheck">
+              <input id="setLoudnormCheck" type="checkbox" bind:checked={settings.loudnorm} />
+              <div>
+                <span class="check-title">Broadcast Audio Leveling (EBU R128 / -14 LUFS)</span>
+                <p class="check-desc">Normalizes speaker volume to YouTube/podcast loudness standards during direct MP4 renders.</p>
               </div>
             </label>
           </div>

@@ -92,6 +92,12 @@
                     <span class="task-msg">{task.message}</span>
                   </div>
 
+                  {#if task.status === 'running' && task.progress !== null && task.progress !== undefined}
+                    <div class="task-progress-bar">
+                      <div class="task-progress-fill" style="width: {Math.min(100, Math.max(0, task.progress))}%"></div>
+                    </div>
+                  {/if}
+
                   {#if task.result}
                     <div class="task-result-box font-mono">
                       {#if task.result.output_path || task.result.output_file}
@@ -414,6 +420,21 @@
   .task-msg {
     font-size: 0.72rem;
     color: var(--text-secondary);
+  }
+
+  .task-progress-bar {
+    width: 100%;
+    height: 5px;
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-top: 0.35rem;
+  }
+
+  .task-progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #6366f1, #22d3ee);
+    transition: width 0.2s ease;
   }
 
   .task-result-box {

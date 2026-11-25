@@ -19,11 +19,13 @@
     updateSettings,
     addCustomCut,
     deleteCut,
-    getAppSettings
+    getAppSettings,
+    getWaveform
   } from './lib/api.js';
 
   let currentEpisodeId = null;
   let sessionData = null;
+  let waveformData = null;
   let episodesList = [];
   let appSettings = null;
   let filter = 'ALL';
@@ -71,10 +73,24 @@
     }
   }
 
+  async function fetchWaveformForEpisode(epId) {
+    waveformData = null;
+    if (epId === null || epId === undefined) return;
+    try {
+      const wf = await getWaveform(epId);
+      if (Number(currentEpisodeId) === Number(epId)) {
+        waveformData = wf;
+      }
+    } catch (err) {
+      console.warn(`Waveform unavailable for Episode #${epId}:`, err);
+    }
+  }
+
   async function loadSession(epId) {
     if (epId === null || epId === undefined || epId === '') {
       currentEpisodeId = null;
       sessionData = null;
+      waveformData = null;
       isLoading = false;
       return;
     }
@@ -89,10 +105,12 @@
     currentEpisodeId = validId;
     try {
       sessionData = await getSession(validId);
+      fetchWaveformForEpisode(validId);
     } catch (err) {
       console.warn(`No session exists for Episode #${validId}:`, err);
       isIngestOpen = true;
       sessionData = null;
+      waveformData = null;
       currentEpisodeId = null;
     } finally {
       isLoading = false;
@@ -207,6 +225,7 @@
     if (res?.state) {
       sessionData = res;
       currentEpisodeId = epId;
+      fetchWaveformForEpisode(epId);
     } else if (epId) {
       await loadSession(epId);
     }
@@ -292,6 +311,7 @@
         duration={duration || sessionData.state.total_duration_sec}
         {currentTime}
         cuts={cutsList}
+        waveform={waveformData}
         paddingSec={sessionData?.state?.padding_sec || 0.25}
         onSeek={handleSeek}
         onAddCut={handleAddCustomCut}

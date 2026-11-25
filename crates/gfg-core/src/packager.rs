@@ -1,23 +1,37 @@
 use anyhow::Result;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
+use crate::media::MediaInfo;
 use crate::models::{EpisodeReviewState, SpeakerIntro};
 use crate::timeline::fcpxml::FCPXMLBuilder;
 use crate::timeline::kdenlive::KdenliveBuilder;
 use crate::timeline::otio::OTIOBuilder;
+use crate::timeline::{
+    calculate_keep_ranges, format_srt, format_vtt, retime_chapters_to_timeline,
+    retime_cues_to_timeline,
+};
+use crate::vtt::parse_vtt_file;
 
 pub struct ProjectPackager {
     pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub audio_sample_rate: u32,
 }
 
 impl Default for ProjectPackager {
     fn default() -> Self {
-        Self { fps: 30.0 }
+        Self {
+            fps: 30.0,
+            width: 1920,
+            height: 1080,
+            audio_sample_rate: 48000,
+        }
     }
 }
 
@@ -33,7 +47,19 @@ pub struct BundleResult {
 
 impl ProjectPackager {
     pub fn new(fps: f64) -> Self {
-        Self { fps }
+        Self {
+            fps,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_media_info(info: &MediaInfo) -> Self {
+        Self {
+            fps: info.fps,
+            width: info.width,
+            height: info.height,
+            audio_sample_rate: info.audio_sample_rate,
+        }
     }
 
     pub fn create_bundle<P: AsRef<Path>>(
@@ -144,7 +170,7 @@ impl ProjectPackager {
         let mut generated_files = HashMap::new();
 
         if formats_vec.contains(&"kdenlive") || formats_vec.contains(&"all") {
-            let k_builder = KdenliveBuilder::new(self.fps, 1920, 1080);
+            let k_builder = KdenliveBuilder::new(self.fps, self.width, self.height);
             let kdenlive_xml = k_builder.build_project(
                 title,
                 &rel_media_path,
@@ -161,7 +187,8 @@ impl ProjectPackager {
         }
 
         if formats_vec.contains(&"fcpxml") || formats_vec.contains(&"all") {
-            let f_builder = FCPXMLBuilder::new(self.fps, 1920, 1080, 48000);
+            let f_builder =
+                FCPXMLBuilder::new(self.fps, self.width, self.height, self.audio_sample_rate);
             let fcpxml_content = f_builder.build_fcpxml(
                 title,
                 &rel_media_path,
@@ -192,16 +219,38 @@ impl ProjectPackager {
             generated_files.insert("otio".to_string(), p);
         }
 
-        // 4. Metadata Files
+        // 4. Metadata Files (with post-cut re-timed chapters and subtitles)
+        let keeps = calculate_keep_ranges(
+            &state.cuts,
+            state.total_duration_sec,
+            state.padding_sec,
+            0.15,
+        );
+        let shifted_chapters = retime_chapters_to_timeline(&state.chapters, &keeps);
+
         let mut yt_text = format!("=== {} ===\n\n", title);
         if !state.summary.is_empty() {
             yt_text.push_str(&format!("ABOUT THIS EPISODE:\n{}\n\n", state.summary));
         }
-        yt_text.push_str("TIMESTAMPS / CHAPTERS:\n");
-        for ch in &state.chapters {
+        yt_text.push_str("TIMESTAMPS / CHAPTERS (EDITED TIMELINE):\n");
+        for ch in &shifted_chapters {
             yt_text.push_str(&format!("{} {}\n", ch.time_str, ch.title));
         }
         fs::write(meta_dir.join("youtube_chapters.txt"), yt_text)?;
+
+        if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
+            if let Ok(raw_cues) = parse_vtt_file(&state.vtt_file) {
+                let retimed = retime_cues_to_timeline(&raw_cues, &keeps);
+                if !retimed.is_empty() {
+                    let srt_path = meta_dir.join(format!("{}_edited.srt", slug));
+                    let vtt_path = meta_dir.join(format!("{}_edited.vtt", slug));
+                    let _ = fs::write(&srt_path, format_srt(&retimed));
+                    let _ = fs::write(&vtt_path, format_vtt(&retimed));
+                    generated_files.insert("srt".to_string(), srt_path);
+                    generated_files.insert("vtt".to_string(), vtt_path);
+                }
+            }
+        }
 
         let state_json = serde_json::to_string_pretty(&state)?;
         fs::write(meta_dir.join("review_state.json"), state_json)?;
@@ -217,12 +266,12 @@ impl ProjectPackager {
             ## Directory Layout\n\
             - `media/`: Source video file (`{}`)\n\
             - `assets/`: Broadcast graphics & lower thirds\n\
-            - `metadata/`: YouTube chapters and review decisions\n",
+            - `metadata/`: Shifted YouTube chapters, re-timed subtitles (.srt/.vtt), and review decisions\n",
             title, slug, slug, slug, video_filename
         );
         fs::write(bundle_dir.join("README_FOR_EDITORS.md"), readme_content)?;
 
-        // 6. Zip archive
+        // 6. Zip archive (streamed to avoid loading large video files into RAM)
         let zip_path = out_dir.join(format!("{}.zip", bundle_dir_name));
         let zip_file = File::create(&zip_path)?;
         let mut zip_writer = ZipWriter::new(zip_file);
@@ -237,9 +286,7 @@ impl ProjectPackager {
             if path.is_file() {
                 zip_writer.start_file(name.to_string_lossy(), options)?;
                 let mut f = File::open(path)?;
-                let mut buffer = Vec::new();
-                f.read_to_end(&mut buffer)?;
-                zip_writer.write_all(&buffer)?;
+                io::copy(&mut f, &mut zip_writer)?;
             } else if !name.as_os_str().is_empty() {
                 zip_writer.add_directory(name.to_string_lossy(), options)?;
             }

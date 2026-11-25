@@ -1,17 +1,23 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use tauri::Emitter;
 
 use gfg_core::assets::AssetGenerator;
 use gfg_core::config::ConfigManager;
 use gfg_core::gemini::GeminiAnalyzer;
+use gfg_core::media::{extract_waveform_peaks, probe_media, MediaInfo, WaveformData};
 use gfg_core::models::{
     CutCategory, CutSegment, EpisodeReviewState, ReviewMetrics, SeriesConfig, SpeakerIntro,
     YouTubeChapter,
 };
 use gfg_core::packager::ProjectPackager;
-use gfg_core::render::FFmpegRenderer;
+use gfg_core::render::{FFmpegRenderer, RenderOptions};
 use gfg_core::state::StateStore;
+use gfg_core::timeline::{
+    calculate_keep_ranges, format_ass, format_srt, retime_chapters_to_timeline,
+    retime_cues_to_timeline,
+};
 use gfg_core::vtt::{
     detect_mechanical_cuts, generate_editorial_transcript_text, parse_vtt_file,
     seconds_to_timestamp,
@@ -358,7 +364,13 @@ pub async fn finalize_project(
         .to_string();
 
     let b_mode = bundle_mode.unwrap_or_else(|| "full".to_string());
-    let packager = ProjectPackager::new(fps.unwrap_or(30.0));
+    let mut media_info = probe_media(&resolved_media).await.unwrap_or_default();
+    if let Some(explicit_fps) = fps {
+        if explicit_fps > 1.0 {
+            media_info.fps = explicit_fps;
+        }
+    }
+    let packager = ProjectPackager::with_media_info(&media_info);
 
     let lower_thirds_ref = if lower_thirds_data.is_empty() {
         None
@@ -375,7 +387,7 @@ pub async fn finalize_project(
             Some(&resolved_media),
             lower_thirds_ref,
             &formats,
-            true,
+            app_settings.punch_in_zoom,
             &b_mode,
         )
         .map_err(|e| e.to_string())?;
@@ -395,8 +407,32 @@ pub async fn finalize_project(
     })
 }
 
+#[derive(Serialize, Clone)]
+pub struct RenderProgressPayload {
+    pub episode_id: usize,
+    pub percent: f64,
+    pub stage: String,
+}
+
+#[derive(Serialize)]
+pub struct RenderResponse {
+    pub output_path: String,
+    pub subtitle_path: Option<String>,
+    pub chapters_path: Option<String>,
+    pub duration: String,
+    pub loudnorm: bool,
+    pub punch_in_zoom: bool,
+}
+
 #[tauri::command]
-pub async fn render_mp4(episode_id: usize, quality: Option<String>) -> Result<String, String> {
+pub async fn render_mp4(
+    app: tauri::AppHandle,
+    episode_id: usize,
+    quality: Option<String>,
+    loudnorm: Option<bool>,
+    punch_in_zoom: Option<bool>,
+    burn_subtitles: Option<bool>,
+) -> Result<RenderResponse, String> {
     let store = StateStore::default();
     let state = store
         .load_state(episode_id)
@@ -420,26 +456,138 @@ pub async fn render_mp4(episode_id: usize, quality: Option<String>) -> Result<St
 
     let v_path = resolve_media(&state.video_file);
     let resolved_media = fs::canonicalize(&v_path).unwrap_or(v_path);
+    let media_info: MediaInfo = probe_media(&resolved_media).await.unwrap_or_default();
+
+    let use_loudnorm = loudnorm.unwrap_or(app_settings.loudnorm);
+    let use_punch_in = punch_in_zoom.unwrap_or(app_settings.punch_in_zoom);
+    let use_burn_subs = burn_subtitles.unwrap_or(false);
+    let q = quality.unwrap_or_else(|| app_settings.default_render_quality.clone());
+
+    let out_mp4 = out_dir.join(format!("episode_{:02}_rough_cut.mp4", episode_id));
+
+    // Generate re-timed companion subtitles & shifted YouTube chapters alongside the MP4
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+    let final_dur_sec: f64 = keeps.iter().map(|(s, e)| (e - s).max(0.0)).sum();
+
+    let mut subtitle_path_out: Option<String> = None;
+    let mut burn_ass_path: Option<PathBuf> = None;
+
+    if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
+        if let Ok(raw_cues) = parse_vtt_file(&state.vtt_file) {
+            let retimed = retime_cues_to_timeline(&raw_cues, &keeps);
+            if !retimed.is_empty() {
+                let srt_out = out_dir.join(format!("episode_{:02}_rough_cut.srt", episode_id));
+                if fs::write(&srt_out, format_srt(&retimed)).is_ok() {
+                    subtitle_path_out = Some(srt_out.to_string_lossy().to_string());
+                }
+                if use_burn_subs {
+                    let ass_out = out_dir.join(format!("episode_{:02}_rough_cut.ass", episode_id));
+                    if fs::write(&ass_out, format_ass(&retimed, media_info.width, media_info.height))
+                        .is_ok()
+                    {
+                        burn_ass_path = Some(ass_out);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut chapters_path_out: Option<String> = None;
+    if !state.chapters.is_empty() {
+        let shifted = retime_chapters_to_timeline(&state.chapters, &keeps);
+        let mut yt_text = format!("=== {} ===\n\nTIMESTAMPS / CHAPTERS:\n", state.title);
+        for ch in &shifted {
+            yt_text.push_str(&format!("{} {}\n", ch.time_str, ch.title));
+        }
+        let ch_out = out_dir.join(format!("episode_{:02}_chapters.txt", episode_id));
+        if fs::write(&ch_out, yt_text).is_ok() {
+            chapters_path_out = Some(ch_out.to_string_lossy().to_string());
+        }
+    }
+
+    let options = RenderOptions {
+        quality: q.clone(),
+        crossfade_ms: 10.0,
+        loudnorm: use_loudnorm,
+        punch_in_zoom: use_punch_in,
+        subtitle_path: burn_ass_path,
+        source_width: media_info.width,
+        source_height: media_info.height,
+    };
 
     let renderer = FFmpegRenderer::default();
-    let out_mp4 = out_dir.join(format!("episode_{:02}_rough_cut.mp4", episode_id));
-    let q = quality.unwrap_or_else(|| "draft".to_string());
+    let app_clone = app.clone();
+    let _ = app.emit(
+        "render-progress",
+        RenderProgressPayload {
+            episode_id,
+            percent: 0.0,
+            stage: format!("Encoding ({})...", q),
+        },
+    );
 
     let rendered = renderer
-        .render_rough_cut(
+        .render_rough_cut_with_options(
             &resolved_media,
             state.total_duration_sec,
             &state.cuts,
             state.padding_sec,
             None,
             Some(&out_mp4),
-            &q,
-            10.0,
+            &options,
+            move |pct| {
+                let _ = app_clone.emit(
+                    "render-progress",
+                    RenderProgressPayload {
+                        episode_id,
+                        percent: pct,
+                        stage: format!("Encoding MP4... {:.0}%", pct),
+                    },
+                );
+            },
         )
         .await
         .map_err(|e| e.to_string())?;
 
-    Ok(rendered.to_string_lossy().to_string())
+    Ok(RenderResponse {
+        output_path: rendered.to_string_lossy().to_string(),
+        subtitle_path: subtitle_path_out,
+        chapters_path: chapters_path_out,
+        duration: seconds_to_timestamp(final_dur_sec, false),
+        loudnorm: use_loudnorm,
+        punch_in_zoom: use_punch_in,
+    })
+}
+
+#[tauri::command]
+pub async fn get_waveform(episode_id: usize) -> Result<WaveformData, String> {
+    let store = StateStore::default();
+    let state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let v_path = resolve_media(&state.video_file);
+    let resolved = fs::canonicalize(&v_path).unwrap_or(v_path);
+    if !resolved.exists() {
+        return Err(format!("Source media not found: {:?}", resolved));
+    }
+
+    // Target ~12-20 bins/sec for crisp zoomed waveforms while staying compact (~24k floats for 30 min)
+    let bins_per_sec = if state.total_duration_sec > 3600.0 {
+        10.0
+    } else {
+        20.0
+    };
+
+    extract_waveform_peaks(&resolved, bins_per_sec, None)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Serialize)]
@@ -568,7 +716,12 @@ pub async fn ingest_episode(payload: IngestPayload) -> Result<SessionResponse, S
         return Err("No cues found in WebVTT transcript".to_string());
     }
 
-    let total_duration = cues.last().map(|c| c.end_sec).unwrap_or(0.0);
+    let vtt_duration = cues.last().map(|c| c.end_sec).unwrap_or(0.0);
+    let probed_duration = probe_media(&video_path)
+        .await
+        .map(|m| m.duration_sec)
+        .unwrap_or(0.0);
+    let total_duration = probed_duration.max(vtt_duration);
     let min_silence = payload.min_silence_sec.unwrap_or(1.5);
 
     // 2. Extract Mechanical Cuts
@@ -736,6 +889,10 @@ pub fn get_stream_port() -> u16 {
     crate::stream::get_stream_port()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub project_name: String,
@@ -745,6 +902,8 @@ pub struct AppSettings {
     pub default_padding_sec: f64,
     pub min_silence_sec: f64,
     pub punch_in_zoom: bool,
+    #[serde(default = "default_true")]
+    pub loudnorm: bool,
     pub default_export_format: String,
     pub default_render_quality: String,
     pub gemini_api_key: String,
@@ -762,6 +921,7 @@ impl Default for AppSettings {
             default_padding_sec: 0.25,
             min_silence_sec: 1.5,
             punch_in_zoom: true,
+            loudnorm: true,
             default_export_format: "all".to_string(),
             default_render_quality: "draft".to_string(),
             gemini_api_key: key,

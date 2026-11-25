@@ -170,13 +170,32 @@ export async function finalizeProject(episodeId, format, bundleMode, fps) {
   });
 }
 
-export async function renderMp4(episodeId, quality) {
+export async function renderMp4(episodeId, quality, options = {}) {
   await logToTerminal('INFO', `Starting native FFmpeg render for episode #${episodeId} (quality: ${quality})`, 'RENDER');
-  const path = await invokeTauri('render_mp4', {
+  const res = await invokeTauri('render_mp4', {
     episodeId: Number(episodeId),
-    quality
+    quality,
+    loudnorm: options.loudnorm !== undefined ? Boolean(options.loudnorm) : null,
+    punchInZoom: options.punchInZoom !== undefined ? Boolean(options.punchInZoom) : null,
+    burnSubtitles: options.burnSubtitles !== undefined ? Boolean(options.burnSubtitles) : null,
   });
-  return { status: 'success', output_path: path };
+  return { status: 'success', ...res };
+}
+
+export async function getWaveform(episodeId) {
+  return invokeTauri('get_waveform', { episodeId: Number(episodeId) });
+}
+
+export async function listenTauriEvent(eventName, handler) {
+  if (typeof window === 'undefined') return () => {};
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return () => {};
+  try {
+    return await listen(eventName, (event) => handler(event.payload));
+  } catch (err) {
+    console.warn(`Failed to listen to Tauri event '${eventName}':`, err);
+    return () => {};
+  }
 }
 
 let cachedStreamPort = 0;

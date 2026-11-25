@@ -2,6 +2,7 @@ pub mod assets;
 pub mod audio;
 pub mod config;
 pub mod gemini;
+pub mod media;
 pub mod models;
 pub mod packager;
 pub mod render;

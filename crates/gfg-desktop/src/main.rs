@@ -22,6 +22,7 @@ fn main() {
             commands::list_episodes,
             commands::finalize_project,
             commands::render_mp4,
+            commands::get_waveform,
             commands::save_uploaded_file,
             commands::list_input_files,
             commands::ingest_episode,

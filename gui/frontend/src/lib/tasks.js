@@ -35,6 +35,7 @@ export async function runBackgroundTask({ title, type = 'generic', action, onSuc
     startedAt: new Date(),
     completedAt: null,
     message: 'Processing in background...',
+    progress: null,
     result: null,
     error: null,
   };
@@ -43,10 +44,14 @@ export async function runBackgroundTask({ title, type = 'generic', action, onSuc
   await logToTerminal('INFO', `[Background Task Started] ${title} (${taskId})`, 'BACKGROUND_TASK');
 
   try {
-    const result = await action((progressMsg) => {
+    const result = await action((progressMsg, percent = null) => {
       backgroundTasks.update(tasks => tasks.map(t => {
         if (t.id === taskId) {
-          return { ...t, message: progressMsg };
+          return {
+            ...t,
+            message: progressMsg,
+            progress: percent !== null && percent !== undefined ? Number(percent) : t.progress,
+          };
         }
         return t;
       }));
@@ -59,6 +64,7 @@ export async function runBackgroundTask({ title, type = 'generic', action, onSuc
           status: 'completed',
           completedAt: new Date(),
           message: 'Completed successfully',
+          progress: 100,
           result,
         };
       }

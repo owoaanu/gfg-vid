@@ -5,6 +5,7 @@
   export let duration = 1;
   export let currentTime = 0;
   export let cuts = [];
+  export let waveform = null;
   export let paddingSec = 0.25;
   export let onSeek = (timeSec) => {};
   export let onAddCut = (cutData) => {};
@@ -16,6 +17,8 @@
   let zoomSliderEl;
   let detailTrackEl;
   let minimapTrackEl;
+  let detailWaveformCanvas;
+  let minimapWaveformCanvas;
 
   // Selection Range for Custom Cut
   let selectionStart = null; // in seconds
@@ -70,6 +73,59 @@
 
   // Dynamic time tick generator for zoomed track
   $: ticks = generateTicks(viewStart, viewEnd, zoomLevel);
+
+  // Re-draw audio waveforms reactively when waveform data or viewport changes
+  $: if (detailWaveformCanvas && waveform && waveform.peaks && waveform.peaks.length > 0) {
+    drawWaveformCanvas(detailWaveformCanvas, waveform, viewStart, viewEnd, 'rgba(56, 189, 248, 0.42)');
+  }
+  $: if (minimapWaveformCanvas && waveform && waveform.peaks && waveform.peaks.length > 0) {
+    drawWaveformCanvas(minimapWaveformCanvas, waveform, 0, safeDuration, 'rgba(148, 163, 184, 0.35)');
+  }
+
+  function drawWaveformCanvas(canvas, wf, startSec, endSec, fillStyle) {
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(1, Math.floor(rect.width));
+    const cssH = Math.max(1, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    if (canvas.width !== cssW * dpr || canvas.height !== cssH * dpr) {
+      canvas.width = cssW * dpr;
+      canvas.height = cssH * dpr;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const peaks = wf.peaks;
+    const bps = wf.bins_per_sec || 20;
+    const totalBins = peaks.length;
+    const spanSec = Math.max(0.01, endSec - startSec);
+    const midY = cssH / 2;
+    const barStep = 2; // 2px per bar for crisp look
+    const barW = 1.5;
+
+    ctx.fillStyle = fillStyle;
+    for (let x = 0; x < cssW; x += barStep) {
+      const t0 = startSec + (x / cssW) * spanSec;
+      const t1 = startSec + ((x + barStep) / cssW) * spanSec;
+      const idx0 = Math.max(0, Math.min(totalBins - 1, Math.floor(t0 * bps)));
+      const idx1 = Math.max(idx0, Math.min(totalBins - 1, Math.ceil(t1 * bps)));
+
+      let peak = 0;
+      for (let i = idx0; i <= idx1; i++) {
+        if (peaks[i] > peak) peak = peaks[i];
+      }
+
+      const barH = Math.max(1.5, peak * (cssH * 0.84));
+      ctx.fillRect(x, midY - barH / 2, barW, barH);
+    }
+
+    ctx.restore();
+  }
 
   function generateTicks(start, end, zoom) {
     const span = end - start;
@@ -421,6 +477,7 @@
     >
       <!-- Base footage -->
       <div class="minimap-base"></div>
+      <canvas bind:this={minimapWaveformCanvas} class="waveform-canvas"></canvas>
 
       <!-- Cut segments on minimap -->
       {#each cuts as cut (cut.id)}
@@ -487,6 +544,7 @@
     >
       <!-- Base kept clip gradient -->
       <div class="detail-track-base"></div>
+      <canvas bind:this={detailWaveformCanvas} class="waveform-canvas"></canvas>
 
       <!-- Render cuts visible within current zoomed viewport -->
       {#each cuts as cut (cut.id)}
@@ -911,6 +969,15 @@
     border-bottom-right-radius: var(--radius-sm);
     cursor: crosshair;
     overflow: visible;
+  }
+
+  .waveform-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 1;
   }
 
   .detail-track-base {

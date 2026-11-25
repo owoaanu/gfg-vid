@@ -1,5 +1,5 @@
 <script>
-  import { renderMp4, getAppSettings } from '../lib/api.js';
+  import { renderMp4, getAppSettings, listenTauriEvent } from '../lib/api.js';
   import { runBackgroundTask } from '../lib/tasks.js';
 
   export let isOpen = false;
@@ -8,6 +8,11 @@
   export let onRenderSuccess = (data) => {};
 
   let quality = 'draft';
+  let loudnorm = true;
+  let punchInZoom = true;
+  let burnSubtitles = false;
+  let renderPercent = 0;
+  let renderStage = '';
   let isRendering = false;
   let errorMsg = '';
   let renderResult = null;
@@ -19,6 +24,8 @@
       dialogEl.showModal();
       renderResult = null;
       errorMsg = '';
+      renderPercent = 0;
+      renderStage = '';
       loadQualityDefault();
     } else if (!isOpen && dialogEl.open) {
       dialogEl.close();
@@ -28,17 +35,21 @@
   async function loadQualityDefault() {
     try {
       const cfg = await getAppSettings();
-      if (cfg && cfg.default_render_quality) {
-        quality = cfg.default_render_quality;
+      if (cfg) {
+        if (cfg.default_render_quality) quality = cfg.default_render_quality;
+        if (cfg.loudnorm !== undefined) loudnorm = Boolean(cfg.loudnorm);
+        if (cfg.punch_in_zoom !== undefined) punchInZoom = Boolean(cfg.punch_in_zoom);
       }
     } catch (err) {
-      console.warn('Failed to load default render quality:', err);
+      console.warn('Failed to load default render settings:', err);
     }
   }
 
   async function handleRender(runInBackground = false) {
     isRendering = true;
     errorMsg = '';
+    renderPercent = 0;
+    renderStage = `Encoding (${quality})...`;
 
     if (runInBackground) {
       onClose();
@@ -48,10 +59,26 @@
       title: `Render MP4 (Ep #${episodeId})`,
       type: 'render',
       action: async (updateProgress) => {
-        updateProgress(`Splicing segments & encoding (${quality})...`);
-        return await renderMp4(episodeId, quality);
+        updateProgress(`Splicing segments & encoding (${quality})...`, 0);
+        const unlisten = await listenTauriEvent('render-progress', (payload) => {
+          if (payload && Number(payload.episode_id) === Number(episodeId)) {
+            renderPercent = Number(payload.percent || 0);
+            renderStage = payload.stage || `Encoding... ${renderPercent}%`;
+            updateProgress(renderStage, renderPercent);
+          }
+        });
+        try {
+          return await renderMp4(episodeId, quality, {
+            loudnorm,
+            punchInZoom,
+            burnSubtitles,
+          });
+        } finally {
+          unlisten();
+        }
       },
       onSuccess: (data) => {
+        renderPercent = 100;
         renderResult = data;
         isRendering = false;
         onRenderSuccess(data);
@@ -108,15 +135,27 @@
         <div class="result-details font-mono">
           <div class="detail-row">
             <span class="label">Rendered MP4:</span>
-            <span class="val">{renderResult.output_file}</span>
+            <span class="val">{renderResult.output_path || renderResult.output_file}</span>
+          </div>
+          {#if renderResult.subtitle_path}
+            <div class="detail-row">
+              <span class="label">Re-Timed Subtitles:</span>
+              <span class="val">{renderResult.subtitle_path}</span>
+            </div>
+          {/if}
+          {#if renderResult.chapters_path}
+            <div class="detail-row">
+              <span class="label">Shifted Chapters:</span>
+              <span class="val">{renderResult.chapters_path}</span>
+            </div>
+          {/if}
+          <div class="detail-row">
+            <span class="label">Edited Duration:</span>
+            <span class="val">{renderResult.duration || 'Done'}</span>
           </div>
           <div class="detail-row">
-            <span class="label">Duration:</span>
-            <span class="val">{renderResult.duration}</span>
-          </div>
-          <div class="detail-row">
-            <span class="label">Audio Crossfade:</span>
-            <span class="val">10ms (Zero Click Pop Protection)</span>
+            <span class="label">Audio Finishing:</span>
+            <span class="val">10ms Crossfades{renderResult.loudnorm ? ' + -14 LUFS Loudnorm' : ''}</span>
           </div>
         </div>
       </div>
@@ -128,26 +167,53 @@
       <div class="modal-body">
         <div class="render-info-box">
           <p>
-            FFmpeg will extract all kept speech segments, apply <strong>10ms micro-crossfades</strong> to prevent cut pops, and superimpose the transparent branding lower thirds.
+            FFmpeg will splice all kept segments with <strong>10ms micro-crossfades</strong> and automatically save re-timed <code>.srt</code> subtitles and shifted YouTube chapters alongside the MP4.
           </p>
         </div>
 
         <div class="form-group">
           <label for="renderQuality">Encoding Quality</label>
-          <select id="renderQuality" bind:value={quality}>
+          <select id="renderQuality" bind:value={quality} disabled={isRendering}>
             <option value="draft">Fast Draft (Ultrafast preset - Instant review)</option>
-            <option value="high">High Quality (Medium preset, CRF 20 - Broadcast master)</option>
+            <option value="high">High Quality (Medium preset, CRF 19 - Broadcast master)</option>
           </select>
         </div>
+
+        <div class="render-toggles">
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={loudnorm} disabled={isRendering} />
+            <span><strong>Broadcast Audio Leveling (-14 LUFS)</strong> — Smooths quiet & loud speakers</span>
+          </label>
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={punchInZoom} disabled={isRendering} />
+            <span><strong>Alternating 112% Punch-In Zoom</strong> — Smoothly masks jump cuts</span>
+          </label>
+          <label class="toggle-row">
+            <input type="checkbox" bind:checked={burnSubtitles} disabled={isRendering} />
+            <span><strong>Burn Re-Timed Subtitles</strong> — Hardcode clean captions onto the MP4</span>
+          </label>
+        </div>
+
+        {#if isRendering}
+          <div class="live-progress-box">
+            <div class="progress-meta">
+              <span>{renderStage || 'Encoding...'}</span>
+              <span class="font-mono">{Math.round(renderPercent)}%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" style="width: {Math.min(100, Math.max(2, renderPercent))}%"></div>
+            </div>
+          </div>
+        {/if}
       </div>
 
       <div class="modal-footer">
-        <button class="btn btn-secondary" on:click={onClose} disabled={isRendering}>
+        <button class="btn btn-secondary" on:click={onClose}>
           {isRendering ? 'Run in Background & Close' : 'Cancel'}
         </button>
         {#if isRendering}
           <button class="btn btn-accent" disabled>
-            <span class="spinner"></span> Rendering in Progress...
+            <span class="spinner"></span> Rendering {Math.round(renderPercent)}%...
           </button>
         {:else}
           <button class="btn btn-secondary" on:click={() => handleRender(true)}>
@@ -250,6 +316,63 @@
     display: flex;
     flex-direction: column;
     gap: 0.35rem;
+  }
+
+  .render-toggles {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding: 0.85rem 1rem;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+  }
+
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    font-size: 0.8rem;
+    font-weight: 400;
+    text-transform: none;
+    letter-spacing: normal;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .toggle-row strong {
+    color: var(--text-primary);
+  }
+
+  .live-progress-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    padding: 0.75rem 1rem;
+    background: rgba(99, 102, 241, 0.08);
+    border: 1px solid rgba(99, 102, 241, 0.25);
+    border-radius: var(--radius-md);
+  }
+
+  .progress-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.78rem;
+    color: #c7d2fe;
+  }
+
+  .progress-track {
+    width: 100%;
+    height: 7px;
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #6366f1, #22d3ee);
+    transition: width 0.2s ease;
   }
 
   label {
