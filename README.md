@@ -1,148 +1,79 @@
-# Automated Webinar Video Ingestion & Rough-Cut Pipeline (`gfg_vid_pipeline`)
+# GFG Video Pipeline Studio (Rust + Tauri v2 + Svelte 5)
 
-A decoupled, high-performance post-production automation tool built in Python and Svelte 5. Designed to ingest raw Google Meet webinar recordings (`.mp4`) and WebVTT transcripts (`.vtt`), detect technical and semantic cuts using Gemini structured outputs alongside acoustic waveform analysis (`ffmpeg silencedetect`), provide a reactive **Svelte 5** review studio with an **in-browser video player and real-time cut auditioning**, and export multi-track timelines for **Kdenlive (`.kdenlive`)**, **OpenTimelineIO (`.otio`)**, and **DaVinci Resolve / Premiere Pro (`.fcpxml`)** or render rough-cut MP4s directly with 10ms audio pop protection.
+A **standalone, local-first desktop studio and headless CLI** built in pure Rust for automating spoken-word, webinar, and podcast post-production:
+
+**Drop-in `.mp4` → Auto-Transcription (\$0 Groq Whisper) → Hybrid Acoustic + Gemini Cut Review → Direct MP4 / Multi-NLE Export → Post-Cut Short-Form Studio (9:16 Vertical Clips).**
 
 ---
 
 ## Key Capabilities
 
-- **Reactive Svelte 5 Studio with In-Browser Video Player:**
-  - Embedded HTML5 video player with HTTP 206 byte-range partial-content streaming.
-  - **Live Auditioning Mode:** Automatically fast-forwards/skips past approved cuts in real-time as the video plays so you can preview the rough cut directly in the browser.
-  - **Interactive Visual Timeline Strip:** Full-width visual scrub bar displaying kept speech in cyan/emerald and cut segments in rose/amber.
-  - **"Jump & Audition" Action:** Instantly seeks player to 2 seconds before any proposed cut.
-- **Direct Headless MP4 Rendering (FFmpeg):**
-  - Render an immediate rough-cut MP4 without launching video editing software (`python cli.py render --episode 1` or via Web Studio).
-  - **10ms Audio Pop Protection:** Automatic micro-crossfades at cut boundaries eliminate room-tone jumps, clicks, and pops.
-- **Dual-Layer Editorial & Acoustic Detection:**
-  - **Acoustic Waveform Analysis:** Uses FFmpeg `silencedetect` to catch millisecond-accurate dead air independent of transcript lag.
-  - **Conversational Filler-Word Isolation:** Flags verbal hesitations (*"um"*, *"uh"*, *"you know"*, *"like"*).
-  - **Gemini Semantic Pruning:** Flags tangents, fluff, screen-share lag, and repetitive explanations using structured output validation.
-- **Universal NLE Compatibility:**
-  - **Native Kdenlive:** Generates `.kdenlive` (MLT XML) with synchronized A1 audio and V1 video tracks.
-  - **OpenTimelineIO:** Universal `.otio` timeline interchange.
-  - **DaVinci Resolve & Premiere Pro:** Industry-standard Final Cut Pro XML (`.fcpxml`) with multi-track mapping.
-- **Dynamic Vector Branding:** Auto-generates high-resolution transparent lower-thirds using SVG templates (`cairosvg`) placed at speaker introduction timestamps.
-- **Batch Pipeline Processing:** Run automated analysis or builds across all configured episodes (`batch-analyze`, `batch-build`).
+- **Drop-In `.mp4` Ingestion (Optional `.vtt`):**
+  - Drop in any raw `.mp4`, `.mov`, `.mkv`, or `.webm`. If you don't attach a `.vtt` transcript, the app extracts a lightweight 16 kHz mono MP3 via FFmpeg and transcribes it automatically via **Groq's Free Tier (`whisper-large-v3-turbo`**, with automatic fallback to **`whisper-large-v3`** on HTTP 429 and automatic chunking for 90+ minute recordings).
+  - Transcripts are cached locally in `cache/transcripts/` so an episode is never transcribed twice.
+- **Hybrid Editorial Cut Detection:**
+  - Combines FFmpeg `silencedetect` acoustic dead-air analysis, filler-word & stutter detection, and **Google Gemini** semantic editorial review (free AI Studio tier).
+  - Automatic `ffprobe` media probing locks exact FPS, resolution, true duration, and audio sample rate across all timelines and renders.
+- **Interactive Editorial Review Studio:**
+  - Embedded local HTTP 206 byte-range video player with real-time **Audition Skip** playback.
+  - Zoomable timeline scrubber with live **audio waveform visualization** and custom cut selection (`I`/`O`/`C` shortcuts).
+  - Non-disruptive **Activity Hub** tracking background renders and exports with real-time progress bars.
+- **Direct MP4 Finishing & Multi-NLE Packaging:**
+  - Direct FFmpeg MP4 render with **10ms audio crossfades**, optional **EBU R128 `-14 LUFS` loudness leveling**, **alternating 112% punch-in zoom**, optional burned-in subtitles, and automatic companion **re-timed `.srt` + shifted YouTube chapters**.
+  - Portable `.zip` team bundles exporting **Kdenlive (`.kdenlive`)**, **DaVinci Resolve / Premiere (`.fcpxml`)**, **OpenTimelineIO (`.otio`)**, pure-Rust `resvg` PNG lower-thirds, and re-timed subtitles/chapters.
+- **Post-Cut Short-Form Studio:**
+  - Runs directly on your **cleaned, post-cut episode** (every approved cut is automatically excluded).
+  - Gemini identifies 3–8 standalone 30–75s highlight clips with hook scores and editable start/end bounds.
+  - Batch-exports **9:16 Vertical (Blurred Fit for slides/webinars OR Full Portrait Crop)**, **1:1 Square**, or **16:9** MP4s with optional burned-in `.ass` captions and `-14 LUFS` audio mastering.
 
 ---
 
-## Directory Layout
+## \$0 API Setup (Settings Panel)
+
+Open **⚙️ Settings** inside the desktop app (stored locally in `config/settings.json`, gitignored):
+1. **Google Gemini API Key** — Free at [aistudio.google.com](https://aistudio.google.com/) (editorial cuts, chapters, and Short-Form highlight selection).
+2. **Groq API Key** — Free at [console.groq.com](https://console.groq.com/) (optional; enables drop-in `.mp4` auto-transcription via `whisper-large-v3-turbo` with automatic `whisper-large-v3` fallback — up to 16 hrs of audio/day at \$0, no GPU required).
+
+---
+
+## Workspace Architecture
 
 ```text
 gfg_vid_pipeline/
-├── config/
-│   └── episodes.json            # Master configuration for all 11 episodes
-├── templates/
-│   └── lower_third_template.svg # Broadcast-grade SVG template with {{TOKENS}}
-├── core/                        # 100% Headless Core Engine (Zero GUI/Web dependencies)
-│   ├── models.py                # Pydantic schemas (Cuts, Chapters, ReviewState)
-│   ├── config_manager.py        # Validates and persists configuration
-│   ├── vtt_parser.py            # VTT ingestion, cue normalization, gap analysis
-│   ├── audio_analyzer.py        # FFmpeg silencedetect & filler word analyzer
-│   ├── gemini_analyzer.py       # Gemini API client with structured outputs & caching
-│   ├── state_store.py           # Portable JSON review state management
-│   ├── timeline_builder.py      # Cut inversion, padding, and multi-track OTIO creation
-│   ├── kdenlive_builder.py      # Native Kdenlive MLT XML with synced A1/V1 tracks
-│   ├── fcpxml_builder.py        # Apple Final Cut Pro XML for DaVinci Resolve & Premiere
-│   ├── ffmpeg_renderer.py       # Headless direct MP4 rendering with 10ms audio crossfades
-│   └── asset_generator.py       # Dynamic SVG token replacement and PNG rasterization
-├── gui/
-│   ├── frontend/                # Svelte 5 + Vite Web Studio (compiled to dist/)
-│   └── web/
-│       ├── server.py            # FastAPI micro-service with byte-range video streaming
-│       └── static/              # Fallback static assets
-├── input/                       # Source recordings (.mp4) and transcripts (.vtt)
-├── output/                      # Generated .kdenlive, .otio, .fcpxml, rough-cut .mp4, and assets
-├── cache/                       # Cached LLM analyses and review states
-├── cli.py                       # Headless CLI entrypoint
-├── run_gui.py                   # Interactive Svelte Review Studio Launcher
-├── requirements.txt
-└── tests/                       # Complete Pytest automated test suite (18 tests)
+├── Cargo.toml                  # Rust workspace root
+├── crates/
+│   ├── gfg-core/               # Core engine: media probing, waveform, Groq STT, Gemini AI,
+│   │                           # timeline math, NLE builders, resvg assets, FFmpeg renderer, Shorts
+│   ├── gfg-cli/                # Scriptable headless CLI (clap v4)
+│   └── gfg-desktop/            # Tauri v2 native desktop app + HTTP 206 streaming server
+├── gui/frontend/               # Svelte 5 + Vite Review & Short-Form Studio UI
+├── templates/                  # SVG lower-third graphic templates
+└── .github/workflows/          # Multi-platform Windows (.msi/.exe) & Linux (.deb/.AppImage) CI
 ```
 
 ---
 
-## Quickstart Guide
+## Local Development
 
-### 1. Setup Environment
+### Prerequisites
+- **Rust** (stable toolchain)
+- **Node.js 20+**
+- **FFmpeg & FFprobe** on `PATH` (or placed in `crates/gfg-desktop/resources/bin/`)
+- *Linux only:* `libwebkit2gtk-4.1-dev`, `libappindicator3-dev`, `librsvg2-dev`, `zenity` (or `kdialog`)
+
+### Build & Run Desktop Studio
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+# 1. Build Svelte 5 frontend bundle
+cd gui/frontend && npm install && npm run build && cd ../..
+
+# 2. Launch native desktop application
+cargo run --package gfg-desktop
 ```
 
-### 2. Configure API Key
-Create a `.env` file in the root directory:
+### Run Tests
 ```bash
-GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_MODEL=gemini-flash-lite-latest
+cargo test --workspace
 ```
 
-### 3. Step 1: Analyze Episode
-Run Gemini semantic analysis + FFmpeg acoustic silence detection:
-```bash
-python cli.py analyze --episode 1
-```
-
-### 4. Step 2: Interactive Review in Svelte Studio
-Launch the local review studio:
-```bash
-python run_gui.py --episode 1
-```
-Open **`http://127.0.0.1:8765`** in your browser:
-- Watch and scrub video in-browser with byte-range streaming.
-- Toggle **Audition Mode** to preview rough cuts with cuts skipped in real time.
-- Click **"Jump & Audition"** on individual cards to verify specific cut points.
-- Adjust the speech buffer padding slider (`0ms - 500ms`).
-- Click **"🎥 Render MP4"** for instant direct rough cut or **"⚡ Export Timeline"** for NLE projects.
-
-### 5. Step 3: Direct Headless MP4 Rendering
-Render an immediate rough-cut MP4 directly from the terminal:
-```bash
-python cli.py render --episode 1 --quality draft
-```
-High quality broadcast master:
-```bash
-python cli.py render --episode 1 --quality high
-```
-
-### 6. Step 4: Export to Kdenlive, DaVinci Resolve, or OTIO
-Generate project timelines headlessly:
-```bash
-# Export all formats (Kdenlive + OTIO + DaVinci Resolve FCPXML)
-python cli.py build --episode 1 --format all
-
-# Or specific formats:
-python cli.py build --episode 1 --format fcpxml   # DaVinci Resolve / Premiere
-python cli.py build --episode 1 --format kdenlive # Native Kdenlive MLT XML
-python cli.py build --episode 1 --format otio     # OpenTimelineIO
-```
-
-### 7. Step 5: Batch Multi-Episode Automation
-```bash
-# Analyze all configured episodes with available media:
-python cli.py batch-analyze
-
-# Build all timelines in bulk:
-python cli.py batch-build --format all
-```
-
----
-
-## Running Tests
-Run the complete automated test suite:
-```bash
-.venv/bin/pytest -v
-```
-Rebuild Svelte frontend if modifying UI components:
-```bash
-cd gui/frontend && npm run build
-```
-
----
-
-## Standalone Rust Desktop Port
-For the full architectural specification, crate topology, and migration roadmap for porting this pipeline to a standalone Rust desktop application (Tauri v2 + Svelte 5), see:
-- [Rust Porting Specification & Implementation Guide](file:///home/edsu-dev/Documents/dev/python/gfg_vid_pipeline/docs/RUST_PORT_GUIDE.md)
-
+### Build Windows / Linux Installers
+Push a version tag (e.g., `git tag v0.2.0 && git push --tags`) or trigger **Actions → Release Desktop Installers** manually in GitHub. The Windows job automatically bundles static `ffmpeg.exe` and `ffprobe.exe` into the `.msi` and `.exe` installers so teammates can install and run immediately with zero setup.

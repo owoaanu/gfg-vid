@@ -4,6 +4,7 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::media::{apply_no_window, resolve_ffmpeg_bin};
 use crate::models::{CutSegment, SpeakerIntro};
 use crate::timeline::{calculate_keep_ranges, map_source_time_to_timeline};
 
@@ -131,7 +132,7 @@ pub struct FFmpegRenderer {
 impl Default for FFmpegRenderer {
     fn default() -> Self {
         Self {
-            ffmpeg_bin: "ffmpeg".to_string(),
+            ffmpeg_bin: resolve_ffmpeg_bin(),
         }
     }
 }
@@ -253,6 +254,7 @@ impl FFmpegRenderer {
         let crf = if options.quality == "draft" { "23" } else { "19" };
 
         let mut cmd = Command::new(&self.ffmpeg_bin);
+        apply_no_window(&mut cmd);
         cmd.args(["-y", "-nostats", "-progress", "pipe:1"]);
         for inp in inputs {
             cmd.arg(inp);

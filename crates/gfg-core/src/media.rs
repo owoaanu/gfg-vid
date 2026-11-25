@@ -63,9 +63,63 @@ pub fn parse_rational_fps(raw: &str) -> Option<f64> {
     }
 }
 
+/// Prevents flashing console windows on Windows when spawning background FFmpeg/FFprobe processes.
+#[allow(unused_variables)]
+pub fn apply_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+/// Resolves an external binary (`ffmpeg` or `ffprobe`), preferring a bundled executable
+/// located beside the application binary (`./`, `./bin/`, `./resources/bin/`) before falling
+/// back to system PATH.
+pub fn resolve_binary(name: &str) -> String {
+    let exe_name = if cfg!(target_os = "windows") && !name.ends_with(".exe") {
+        format!("{}.exe", name)
+    } else {
+        name.to_string()
+    };
+
+    if let Ok(curr_exe) = std::env::current_exe() {
+        if let Some(dir) = curr_exe.parent() {
+            let candidates = [
+                dir.join(&exe_name),
+                dir.join("bin").join(&exe_name),
+                dir.join("resources").join("bin").join(&exe_name),
+                dir.join("..").join("resources").join("bin").join(&exe_name),
+            ];
+            for cand in candidates {
+                if cand.is_file() {
+                    return cand.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+
+    // Also check local dev workspace resources/bin/
+    let dev_cand = PathBuf::from("crates/gfg-desktop/resources/bin").join(&exe_name);
+    if dev_cand.is_file() {
+        return dev_cand.to_string_lossy().to_string();
+    }
+
+    exe_name
+}
+
+pub fn resolve_ffmpeg_bin() -> String {
+    resolve_binary("ffmpeg")
+}
+
+pub fn resolve_ffprobe_bin() -> String {
+    resolve_binary("ffprobe")
+}
+
 /// Probes media metadata (true duration, FPS, resolution, audio sample rate) using ffprobe.
 pub async fn probe_media<P: AsRef<Path>>(path: P) -> Result<MediaInfo> {
-    probe_media_with_bin(path, "ffprobe").await
+    let bin = resolve_ffprobe_bin();
+    probe_media_with_bin(path, &bin).await
 }
 
 pub async fn probe_media_with_bin<P: AsRef<Path>>(path: P, ffprobe_bin: &str) -> Result<MediaInfo> {
@@ -74,7 +128,9 @@ pub async fn probe_media_with_bin<P: AsRef<Path>>(path: P, ffprobe_bin: &str) ->
         return Err(anyhow!("Media file not found: {:?}", media_path));
     }
 
-    let output = Command::new(ffprobe_bin)
+    let mut cmd = Command::new(ffprobe_bin);
+    apply_no_window(&mut cmd);
+    let output = cmd
         .args([
             "-v",
             "quiet",
@@ -217,7 +273,8 @@ pub async fn extract_waveform_peaks<P: AsRef<Path>>(
     bins_per_sec: f64,
     cache_dir: Option<&Path>,
 ) -> Result<WaveformData> {
-    extract_waveform_peaks_with_bin(media_path, bins_per_sec, cache_dir, "ffmpeg").await
+    let bin = resolve_ffmpeg_bin();
+    extract_waveform_peaks_with_bin(media_path, bins_per_sec, cache_dir, &bin).await
 }
 
 pub async fn extract_waveform_peaks_with_bin<P: AsRef<Path>>(
@@ -248,7 +305,9 @@ pub async fn extract_waveform_peaks_with_bin<P: AsRef<Path>>(
     let sample_rate: u32 = 4000;
     let samples_per_bin = ((sample_rate as f64) / safe_bps).round().max(1.0) as usize;
 
-    let mut child = Command::new(ffmpeg_bin)
+    let mut cmd = Command::new(ffmpeg_bin);
+    apply_no_window(&mut cmd);
+    let mut child = cmd
         .args([
             "-v",
             "error",

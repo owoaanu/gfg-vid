@@ -21,12 +21,14 @@
     addCustomCut,
     deleteCut,
     getAppSettings,
-    getWaveform
+    getWaveform,
+    checkSystemHealth
   } from './lib/api.js';
 
   let currentEpisodeId = null;
   let sessionData = null;
   let waveformData = null;
+  let systemHealth = null;
   let episodesList = [];
   let appSettings = null;
   let filter = 'ALL';
@@ -49,6 +51,12 @@
       appSettings = await getAppSettings();
     } catch (e) {
       console.warn('Initial settings load failed:', e);
+    }
+
+    try {
+      systemHealth = await checkSystemHealth();
+    } catch (e) {
+      console.warn('System health check failed:', e);
     }
 
     await fetchEpisodesList();
@@ -290,6 +298,12 @@
   />
 
   <main class="main-content">
+    {#if systemHealth && (!systemHealth.ffmpeg_available || !systemHealth.ffprobe_available)}
+      <div class="health-warning-banner">
+        ⚠️ <strong>FFmpeg / FFprobe not found</strong> — Auto-transcription, waveform extraction, and MP4 rendering require FFmpeg. On Windows run <code>winget install Gyan.FFmpeg</code> or install the bundled release installer.
+      </div>
+    {/if}
+
     {#if isLoading}
       <div class="loading-state">
         <div class="spinner-large"></div>
@@ -643,6 +657,22 @@
   .ws-tab.active {
     background: var(--accent-primary);
     color: #fff;
+  }
+
+  .health-warning-banner {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    color: #fde68a;
+    border-radius: var(--radius-md);
+    padding: 0.7rem 1rem;
+    font-size: 0.82rem;
+    line-height: 1.45;
+  }
+
+  .health-warning-banner code {
+    background: rgba(0, 0, 0, 0.35);
+    padding: 0.1rem 0.4rem;
+    border-radius: 4px;
   }
 
   .font-mono {

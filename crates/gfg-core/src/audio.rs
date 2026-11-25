@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::sync::LazyLock;
 use tokio::process::Command;
 
+use crate::media::{apply_no_window, resolve_ffmpeg_bin};
 use crate::models::{CutCategory, CutSegment};
 use crate::vtt::{seconds_to_timestamp, NormalizedCue};
 
@@ -30,7 +31,7 @@ pub struct AudioAnalyzer {
 impl Default for AudioAnalyzer {
     fn default() -> Self {
         Self {
-            ffmpeg_bin: "ffmpeg".to_string(),
+            ffmpeg_bin: resolve_ffmpeg_bin(),
         }
     }
 }
@@ -59,7 +60,9 @@ impl AudioAnalyzer {
             noise_threshold_db, min_silence_sec
         );
 
-        let output = Command::new(&self.ffmpeg_bin)
+        let mut cmd = Command::new(&self.ffmpeg_bin);
+        apply_no_window(&mut cmd);
+        let output = cmd
             .args([
                 "-nostats",
                 "-i",

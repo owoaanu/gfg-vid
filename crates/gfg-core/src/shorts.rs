@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
+use crate::media::apply_no_window;
 use crate::models::ShortClip;
 use crate::render::escape_ffmpeg_filter_path;
 use crate::timeline::{format_ass, format_srt};
@@ -441,7 +442,9 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
     let (filter_complex, v_lbl, a_lbl) =
         build_short_filtergraph(&subranges, layout, ass_file_path.as_deref(), loudnorm);
 
-    let output = Command::new(ffmpeg_bin)
+    let mut cmd = Command::new(ffmpeg_bin);
+    apply_no_window(&mut cmd);
+    let output = cmd
         .args([
             "-y",
             "-v",

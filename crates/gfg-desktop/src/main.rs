@@ -36,6 +36,7 @@ fn main() {
             commands::get_app_settings,
             commands::save_app_settings,
             commands::pick_directory,
+            commands::check_system_health,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

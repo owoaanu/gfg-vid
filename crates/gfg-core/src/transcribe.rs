@@ -8,7 +8,7 @@ use std::process::Stdio;
 use tempfile::tempdir;
 use tokio::process::Command;
 
-use crate::media::probe_media;
+use crate::media::{apply_no_window, probe_media, resolve_ffmpeg_bin};
 use crate::timeline::format_vtt;
 use crate::vtt::NormalizedCue;
 
@@ -43,7 +43,7 @@ impl GroqTranscriber {
     pub fn new(api_key: String, cache_dir: Option<PathBuf>) -> Self {
         Self {
             api_key,
-            ffmpeg_bin: "ffmpeg".to_string(),
+            ffmpeg_bin: resolve_ffmpeg_bin(),
             cache_dir: cache_dir.unwrap_or_else(|| PathBuf::from("cache/transcripts")),
         }
     }
@@ -102,7 +102,9 @@ impl GroqTranscriber {
         let mp3_path = tmp.path().join("extracted_audio.mp3");
 
         on_stage("Extracting lightweight 16kHz mono audio via FFmpeg...");
-        let extract = Command::new(&self.ffmpeg_bin)
+        let mut extract_cmd = Command::new(&self.ffmpeg_bin);
+        apply_no_window(&mut extract_cmd);
+        let extract = extract_cmd
             .args([
                 "-y",
                 "-v",
@@ -145,7 +147,9 @@ impl GroqTranscriber {
         } else {
             on_stage("Long recording detected (>24 MB audio) — splitting into clean chunks...");
             let chunk_pattern = tmp.path().join("chunk_%03d.mp3");
-            let split = Command::new(&self.ffmpeg_bin)
+            let mut split_cmd = Command::new(&self.ffmpeg_bin);
+            apply_no_window(&mut split_cmd);
+            let split = split_cmd
                 .args([
                     "-y",
                     "-v",

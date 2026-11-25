@@ -300,3 +300,7 @@ export async function pickDirectory(title = 'Select Output Directory') {
   }
   return path;
 }
+
+export async function checkSystemHealth() {
+  return invokeTauri('check_system_health');
+}

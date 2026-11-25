@@ -7,7 +7,10 @@ use gfg_core::assets::AssetGenerator;
 use gfg_core::audio::AudioAnalyzer;
 use gfg_core::config::ConfigManager;
 use gfg_core::gemini::GeminiAnalyzer;
-use gfg_core::media::{extract_waveform_peaks, probe_media, MediaInfo, WaveformData};
+use gfg_core::media::{
+    extract_waveform_peaks, probe_media, resolve_ffmpeg_bin, resolve_ffprobe_bin, MediaInfo,
+    WaveformData,
+};
 use gfg_core::models::{
     CutCategory, CutSegment, EpisodeReviewState, ReviewMetrics, SeriesConfig, ShortClip,
     SpeakerIntro, YouTubeChapter,
@@ -763,6 +766,7 @@ pub async fn render_shorts(
             },
         );
 
+        let ffmpeg_bin = resolve_ffmpeg_bin();
         let item = render_short_clip(
             &resolved_media,
             episode_id,
@@ -773,7 +777,7 @@ pub async fn render_shorts(
             layout_enum,
             use_captions,
             use_loudnorm,
-            "ffmpeg",
+            &ffmpeg_bin,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -1131,44 +1135,128 @@ pub fn log_client(level: String, message: String, context: Option<String>) {
     }
 }
 
+#[derive(Serialize)]
+pub struct SystemHealth {
+    pub ffmpeg_available: bool,
+    pub ffprobe_available: bool,
+    pub ffmpeg_path: String,
+    pub ffprobe_path: String,
+}
+
+#[tauri::command]
+pub fn check_system_health() -> SystemHealth {
+    let ffmpeg_path = resolve_ffmpeg_bin();
+    let ffprobe_path = resolve_ffprobe_bin();
+
+    let check = |bin: &str| -> bool {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    };
+
+    SystemHealth {
+        ffmpeg_available: check(&ffmpeg_path),
+        ffprobe_available: check(&ffprobe_path),
+        ffmpeg_path,
+        ffprobe_path,
+    }
+}
+
 #[tauri::command]
 pub fn pick_file(title: String, filter_ext: Vec<String>) -> Result<Option<String>, String> {
-    // 1. Try zenity (standard on GNOME / Ubuntu Linux desktops)
-    let mut cmd = std::process::Command::new("zenity");
-    cmd.arg("--file-selection").arg(format!("--title={}", title));
-
-    if !filter_ext.is_empty() {
-        let pattern: Vec<String> = filter_ext.iter().map(|ext| format!("*.{}", ext)).collect();
-        cmd.arg(format!("--file-filter=Supported files | {}", pattern.join(" ")));
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let safe_title = title.replace('\'', "''");
+        let filter = if filter_ext.is_empty() {
+            "All files (*.*)|*.*".to_string()
+        } else {
+            let pattern: Vec<String> = filter_ext.iter().map(|ext| format!("*.{}", ext)).collect();
+            let joined = pattern.join(";");
+            format!("Supported files ({})|{}|All files (*.*)|*.*", joined, joined)
+        };
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Title = '{}'; \
+             $d.Filter = '{}'; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}",
+            safe_title, filter
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("Failed to open Windows file dialog: {}", e))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if path.is_empty() { None } else { Some(path) });
     }
 
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Ok(Some(path));
+    #[cfg(target_os = "macos")]
+    {
+        let safe_title = title.replace('"', "\\\"");
+        let script = format!("POSIX path of (choose file with prompt \"{}\")", safe_title);
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+        {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Ok(Some(path));
+                }
             }
+            return Ok(None);
         }
-        return Ok(None);
+        return Err("Failed to open macOS file dialog.".to_string());
     }
 
-    // 2. Try kdialog (KDE desktops)
-    let mut kcmd = std::process::Command::new("kdialog");
-    kcmd.arg("--getopenfilename")
-        .arg(".")
-        .arg(format!("--title={}", title));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        // 1. Try zenity (standard on GNOME / Ubuntu Linux desktops)
+        let mut cmd = std::process::Command::new("zenity");
+        cmd.arg("--file-selection").arg(format!("--title={}", title));
 
-    if let Ok(out) = kcmd.output() {
-        if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Ok(Some(path));
+        if !filter_ext.is_empty() {
+            let pattern: Vec<String> = filter_ext.iter().map(|ext| format!("*.{}", ext)).collect();
+            cmd.arg(format!("--file-filter=Supported files | {}", pattern.join(" ")));
+        }
+
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Ok(Some(path));
+                }
             }
+            return Ok(None);
         }
-        return Ok(None);
-    }
 
-    Err("No native file dialog tool found (zenity or kdialog). You can enter the path manually.".to_string())
+        // 2. Try kdialog (KDE desktops)
+        let mut kcmd = std::process::Command::new("kdialog");
+        kcmd.arg("--getopenfilename")
+            .arg(".")
+            .arg(format!("--title={}", title));
+
+        if let Ok(out) = kcmd.output() {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Ok(Some(path));
+                }
+            }
+            return Ok(None);
+        }
+
+        Err("No native file dialog tool found (zenity or kdialog). You can enter the path manually.".to_string())
+    }
 }
 
 #[tauri::command]
@@ -1269,39 +1357,81 @@ pub fn save_app_settings(settings: AppSettings) -> Result<AppSettings, String> {
 
 #[tauri::command]
 pub fn pick_directory(title: String) -> Result<Option<String>, String> {
-    // 1. Try zenity
-    let mut cmd = std::process::Command::new("zenity");
-    cmd.arg("--file-selection")
-        .arg("--directory")
-        .arg(format!("--title={}", title));
-
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Ok(Some(path));
-            }
-        }
-        return Ok(None);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let safe_title = title.replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = '{}'; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}",
+            safe_title
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("Failed to open Windows folder dialog: {}", e))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if path.is_empty() { None } else { Some(path) });
     }
 
-    // 2. Try kdialog
-    let mut kcmd = std::process::Command::new("kdialog");
-    kcmd.arg("--getexistingdirectory")
-        .arg(".")
-        .arg(format!("--title={}", title));
-
-    if let Ok(out) = kcmd.output() {
-        if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Ok(Some(path));
+    #[cfg(target_os = "macos")]
+    {
+        let safe_title = title.replace('"', "\\\"");
+        let script = format!("POSIX path of (choose folder with prompt \"{}\")", safe_title);
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+        {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Ok(Some(path));
+                }
             }
+            return Ok(None);
         }
-        return Ok(None);
+        return Err("Failed to open macOS folder dialog.".to_string());
     }
 
-    Err("No native folder dialog tool found (zenity or kdialog).".to_string())
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        // 1. Try zenity
+        let mut cmd = std::process::Command::new("zenity");
+        cmd.arg("--file-selection")
+            .arg("--directory")
+            .arg(format!("--title={}", title));
+
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Ok(Some(path));
+                }
+            }
+            return Ok(None);
+        }
+
+        // 2. Try kdialog
+        let mut kcmd = std::process::Command::new("kdialog");
+        kcmd.arg("--getexistingdirectory")
+            .arg(".")
+            .arg(format!("--title={}", title));
+
+        if let Ok(out) = kcmd.output() {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Ok(Some(path));
+                }
+            }
+            return Ok(None);
+        }
+
+        Err("No native folder dialog tool found (zenity or kdialog).".to_string())
+    }
 }
 
 
