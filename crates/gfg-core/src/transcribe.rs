@@ -2,9 +2,11 @@ use anyhow::{anyhow, Result};
 use reqwest::multipart;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::error::Error as StdError;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 use tempfile::tempdir;
 use tokio::process::Command;
 
@@ -15,8 +17,11 @@ use crate::vtt::NormalizedCue;
 const GROQ_TRANSCRIBE_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 const PRIMARY_MODEL: &str = "whisper-large-v3-turbo";
 const FALLBACK_MODEL: &str = "whisper-large-v3";
-const MAX_DIRECT_UPLOAD_BYTES: u64 = 24 * 1024 * 1024; // 24 MB safe margin under Groq's 25 MB cap
-const CHUNK_DURATION_SEC: u64 = 2400; // 40 minutes (~9.6 MB at 32 kbps mono)
+// Keep individual uploads small (~2.7 MB per 15-min chunk at 24 kbps mono) so uploads
+// succeed reliably even on slower or flaky internet connections.
+const MAX_DIRECT_UPLOAD_BYTES: u64 = 6 * 1024 * 1024;
+const CHUNK_DURATION_SEC: u64 = 900; // 15 minutes (~2.7 MB at 24 kbps mono)
+const MAX_TRANSPORT_RETRIES: usize = 3;
 
 #[derive(Debug, Deserialize)]
 pub struct GroqSegment {
@@ -37,6 +42,30 @@ pub struct GroqTranscriber {
     pub api_key: String,
     pub ffmpeg_bin: String,
     pub cache_dir: PathBuf,
+}
+
+fn format_error_chain(err: &dyn StdError) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(src) = current {
+        parts.push(src.to_string());
+        current = src.source();
+    }
+    parts.join(" -> ")
+}
+
+fn build_groq_http_client() -> Result<reqwest::Client> {
+    // Use HTTP/1.1 + explicit User-Agent + TCP keepalive to avoid Cloudflare HTTP/2
+    // RST_STREAM / broken-pipe resets on multipart audio uploads.
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .user_agent("gfg-video-pipeline/0.1 (Rust; Desktop)")
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(300))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(0)
+        .build()?;
+    Ok(client)
 }
 
 impl GroqTranscriber {
@@ -64,9 +93,9 @@ impl GroqTranscriber {
         self.cache_dir.join(format!("tr_{}.vtt", &hash[..16]))
     }
 
-    /// Extracts lightweight 16kHz mono 32kbps MP3 audio from the video, transcribes via
-    /// Groq Whisper Large v3 Turbo (with automatic fallback to whisper-large-v3 on HTTP 429),
-    /// and caches a clean WebVTT file on disk.
+    /// Extracts lightweight 16kHz mono 24kbps MP3 audio from the video, transcribes via
+    /// Groq Whisper Large v3 Turbo (with automatic fallback to whisper-large-v3 on HTTP 429
+    /// and automatic retry on transient network drops), and caches a clean WebVTT file on disk.
     pub async fn transcribe_media<P: AsRef<Path>, F>(
         &self,
         media_path: P,
@@ -117,7 +146,7 @@ impl GroqTranscriber {
                 "-ar",
                 "16000",
                 "-b:a",
-                "32k",
+                "24k",
                 mp3_path.to_str().unwrap_or_default(),
             ])
             .stdout(Stdio::null())
@@ -132,20 +161,21 @@ impl GroqTranscriber {
         }
 
         let mp3_size = fs::metadata(&mp3_path)?.len();
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
-            .build()?;
-
+        let client = build_groq_http_client()?;
         let mut all_cues: Vec<NormalizedCue> = Vec::new();
 
         if mp3_size <= MAX_DIRECT_UPLOAD_BYTES {
-            on_stage("Transcribing audio via Groq Whisper Large v3 Turbo...");
+            let mb = mp3_size as f64 / (1024.0 * 1024.0);
+            on_stage(&format!(
+                "Uploading {:.1} MB audio to Groq Whisper Large v3 Turbo...",
+                mb
+            ));
             let resp = self
                 .transcribe_chunk_with_fallback(&client, &mp3_path, language, &mut on_stage)
                 .await?;
             append_segments_as_cues(&mut all_cues, &resp.segments, 0.0);
         } else {
-            on_stage("Long recording detected (>24 MB audio) — splitting into clean chunks...");
+            on_stage("Splitting audio into fast ~2.7 MB chunks for reliable upload...");
             let chunk_pattern = tmp.path().join("chunk_%03d.mp3");
             let mut split_cmd = Command::new(&self.ffmpeg_bin);
             apply_no_window(&mut split_cmd);
@@ -190,10 +220,13 @@ impl GroqTranscriber {
             let mut offset_sec = 0.0;
 
             for (idx, chunk_path) in chunks.iter().enumerate() {
+                let mb = fs::metadata(chunk_path).map(|m| m.len()).unwrap_or(0) as f64
+                    / (1024.0 * 1024.0);
                 let msg = format!(
-                    "Transcribing chunk {}/{} via Groq Whisper...",
+                    "Transcribing chunk {}/{} ({:.1} MB) via Groq Whisper...",
                     idx + 1,
-                    total_chunks
+                    total_chunks,
+                    mb
                 );
                 on_stage(&msg);
 
@@ -233,7 +266,7 @@ impl GroqTranscriber {
         F: FnMut(&str),
     {
         match self
-            .send_groq_request(client, audio_path, PRIMARY_MODEL, language)
+            .send_with_retries(client, audio_path, PRIMARY_MODEL, language, on_stage)
             .await
         {
             Ok(resp) => Ok(resp),
@@ -243,12 +276,52 @@ impl GroqTranscriber {
                     "[GROQ TRANSCRIBE] Rate limit on {}: {}. Retrying with {}.",
                     PRIMARY_MODEL, msg, FALLBACK_MODEL
                 );
-                self.send_groq_request(client, audio_path, FALLBACK_MODEL, language)
+                self.send_with_retries(client, audio_path, FALLBACK_MODEL, language, on_stage)
                     .await
                     .map_err(|e| anyhow!("{}", e))
             }
             Err(e) => Err(anyhow!("{}", e)),
         }
+    }
+
+    async fn send_with_retries<F>(
+        &self,
+        client: &reqwest::Client,
+        audio_path: &Path,
+        model: &str,
+        language: Option<&str>,
+        on_stage: &mut F,
+    ) -> std::result::Result<GroqVerboseResponse, GroqCallError>
+    where
+        F: FnMut(&str),
+    {
+        let mut last_err: Option<GroqCallError> = None;
+        for attempt in 1..=MAX_TRANSPORT_RETRIES {
+            match self
+                .send_groq_request(client, audio_path, model, language)
+                .await
+            {
+                Ok(resp) => return Ok(resp),
+                Err(GroqCallError::RateLimited(msg)) => return Err(GroqCallError::RateLimited(msg)),
+                Err(GroqCallError::Transient(msg)) => {
+                    eprintln!(
+                        "[GROQ TRANSCRIBE] Attempt {}/{} failed ({}): {}",
+                        attempt, MAX_TRANSPORT_RETRIES, model, msg
+                    );
+                    last_err = Some(GroqCallError::Transient(msg));
+                    if attempt < MAX_TRANSPORT_RETRIES {
+                        on_stage(&format!(
+                            "Network hiccup — retrying Groq upload ({}/{})...",
+                            attempt + 1,
+                            MAX_TRANSPORT_RETRIES
+                        ));
+                        tokio::time::sleep(Duration::from_secs((attempt * 2) as u64)).await;
+                    }
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| GroqCallError::Other("Groq request failed".to_string())))
     }
 
     async fn send_groq_request(
@@ -274,6 +347,7 @@ impl GroqTranscriber {
         let mut form = multipart::Form::new()
             .part("file", file_part)
             .text("model", model.to_string())
+            .text("temperature", "0")
             .text("response_format", "verbose_json")
             .text("timestamp_granularities[]", "segment");
 
@@ -289,16 +363,29 @@ impl GroqTranscriber {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| GroqCallError::Other(format!("Groq HTTP request failed: {}", e)))?;
+            .map_err(|e| {
+                GroqCallError::Transient(format!(
+                    "Groq HTTP request failed: {}",
+                    format_error_chain(&e)
+                ))
+            })?;
 
         let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| GroqCallError::Other(format!("Failed to read Groq response: {}", e)))?;
+        let body = response.text().await.map_err(|e| {
+            GroqCallError::Transient(format!(
+                "Failed to read Groq response: {}",
+                format_error_chain(&e)
+            ))
+        })?;
 
         if status.as_u16() == 429 {
             return Err(GroqCallError::RateLimited(body));
+        }
+        if status.is_server_error() {
+            return Err(GroqCallError::Transient(format!(
+                "Groq server error ({}): {}",
+                status, body
+            )));
         }
         if !status.is_success() {
             return Err(GroqCallError::Other(format!(
@@ -320,6 +407,7 @@ impl GroqTranscriber {
 #[derive(Debug)]
 enum GroqCallError {
     RateLimited(String),
+    Transient(String),
     Other(String),
 }
 
@@ -327,6 +415,7 @@ impl std::fmt::Display for GroqCallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GroqCallError::RateLimited(s) => write!(f, "Groq rate limit exceeded (429): {}", s),
+            GroqCallError::Transient(s) => write!(f, "{}", s),
             GroqCallError::Other(s) => write!(f, "{}", s),
         }
     }
@@ -384,5 +473,10 @@ mod tests {
         let vtt = format_vtt(&cues);
         assert!(vtt.starts_with("WEBVTT"));
         assert!(vtt.contains("00:02:00.120 --> 00:02:02.450"));
+    }
+
+    #[test]
+    fn test_build_groq_http_client() {
+        assert!(build_groq_http_client().is_ok());
     }
 }
