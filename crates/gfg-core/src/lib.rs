@@ -6,6 +6,7 @@ pub mod media;
 pub mod models;
 pub mod packager;
 pub mod render;
+pub mod shorts;
 pub mod state;
 pub mod timeline;
 pub mod transcribe;

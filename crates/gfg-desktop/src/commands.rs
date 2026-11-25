@@ -9,11 +9,15 @@ use gfg_core::config::ConfigManager;
 use gfg_core::gemini::GeminiAnalyzer;
 use gfg_core::media::{extract_waveform_peaks, probe_media, MediaInfo, WaveformData};
 use gfg_core::models::{
-    CutCategory, CutSegment, EpisodeReviewState, ReviewMetrics, SeriesConfig, SpeakerIntro,
-    YouTubeChapter,
+    CutCategory, CutSegment, EpisodeReviewState, ReviewMetrics, SeriesConfig, ShortClip,
+    SpeakerIntro, YouTubeChapter,
 };
 use gfg_core::packager::ProjectPackager;
 use gfg_core::render::{FFmpegRenderer, RenderOptions};
+use gfg_core::shorts::{
+    detect_shorts_with_gemini, map_edited_time_to_source, render_short_clip, RenderedShort,
+    ShortLayout,
+};
 use gfg_core::state::StateStore;
 use gfg_core::timeline::{
     calculate_keep_ranges, format_ass, format_srt, retime_chapters_to_timeline,
@@ -592,6 +596,207 @@ pub async fn get_waveform(episode_id: usize) -> Result<WaveformData, String> {
         .map_err(|e| e.to_string())
 }
 
+#[derive(Serialize, Clone)]
+pub struct ShortsProgressPayload {
+    pub episode_id: usize,
+    pub completed: usize,
+    pub total: usize,
+    pub percent: f64,
+    pub stage: String,
+}
+
+#[derive(Serialize)]
+pub struct RenderShortsResponse {
+    pub output_dir: String,
+    pub rendered: Vec<RenderedShort>,
+}
+
+#[tauri::command]
+pub async fn generate_shorts(
+    episode_id: usize,
+    count: Option<usize>,
+) -> Result<Vec<ShortClip>, String> {
+    let store = StateStore::default();
+    let mut state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    if state.vtt_file.is_empty() || !Path::new(&state.vtt_file).exists() {
+        return Err("Transcript (.vtt) not found for this episode. Re-ingest the episode first.".to_string());
+    }
+
+    let raw_cues = parse_vtt_file(&state.vtt_file).map_err(|e| e.to_string())?;
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+    let retimed_cues = retime_cues_to_timeline(&raw_cues, &keeps);
+
+    let app_settings = get_app_settings().unwrap_or_default();
+    let gemini_key = if !app_settings.gemini_api_key.trim().is_empty() {
+        app_settings.gemini_api_key.trim().to_string()
+    } else {
+        std::env::var("GEMINI_API_KEY").unwrap_or_default()
+    };
+
+    let shorts = detect_shorts_with_gemini(
+        &gemini_key,
+        None,
+        &retimed_cues,
+        &state.title,
+        count.unwrap_or(5),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    state.shorts = shorts.clone();
+    store.save_state(&mut state).map_err(|e| e.to_string())?;
+    Ok(shorts)
+}
+
+#[tauri::command]
+pub fn save_shorts(episode_id: usize, mut shorts: Vec<ShortClip>) -> Result<Vec<ShortClip>, String> {
+    let store = StateStore::default();
+    let mut state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    for (idx, s) in shorts.iter_mut().enumerate() {
+        s.id = idx + 1;
+        s.duration_sec = ((s.end_sec - s.start_sec).max(0.0) * 1000.0).round() / 1000.0;
+    }
+
+    state.shorts = shorts.clone();
+    store.save_state(&mut state).map_err(|e| e.to_string())?;
+    Ok(shorts)
+}
+
+#[tauri::command]
+pub fn map_edited_to_source(episode_id: usize, edited_sec: f64) -> Result<f64, String> {
+    let store = StateStore::default();
+    let state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+
+    Ok(map_edited_time_to_source(edited_sec, &keeps).unwrap_or(0.0))
+}
+
+#[tauri::command]
+pub async fn render_shorts(
+    app: tauri::AppHandle,
+    episode_id: usize,
+    layout: Option<String>,
+    burn_captions: Option<bool>,
+    loudnorm: Option<bool>,
+) -> Result<RenderShortsResponse, String> {
+    let store = StateStore::default();
+    let state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let selected: Vec<ShortClip> = state
+        .shorts
+        .iter()
+        .filter(|s| s.selected && s.end_sec > s.start_sec)
+        .cloned()
+        .collect();
+
+    if selected.is_empty() {
+        return Err("No Short clips are selected for export.".to_string());
+    }
+
+    let app_settings = get_app_settings().unwrap_or_default();
+    let out_root = PathBuf::from(if !app_settings.output_dir.trim().is_empty() {
+        app_settings.output_dir.clone()
+    } else {
+        "output".to_string()
+    });
+    let shorts_dir = out_root.join(format!("episode_{:02}_shorts", episode_id));
+    fs::create_dir_all(&shorts_dir).map_err(|e| e.to_string())?;
+
+    let v_path = resolve_media(&state.video_file);
+    let resolved_media = fs::canonicalize(&v_path).unwrap_or(v_path);
+
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+    let retimed_cues = if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
+        parse_vtt_file(&state.vtt_file)
+            .map(|c| retime_cues_to_timeline(&c, &keeps))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let layout_enum = ShortLayout::from_str_lossy(layout.as_deref().unwrap_or("vertical_blur"));
+    let use_captions = burn_captions.unwrap_or(true);
+    let use_loudnorm = loudnorm.unwrap_or(app_settings.loudnorm);
+    let total = selected.len();
+    let mut rendered = Vec::with_capacity(total);
+
+    for (idx, clip) in selected.iter().enumerate() {
+        let pct = ((idx as f64) / (total as f64) * 100.0).round();
+        let _ = app.emit(
+            "shorts-progress",
+            ShortsProgressPayload {
+                episode_id,
+                completed: idx,
+                total,
+                percent: pct,
+                stage: format!("Rendering Short {}/{}: {}", idx + 1, total, clip.title),
+            },
+        );
+
+        let item = render_short_clip(
+            &resolved_media,
+            episode_id,
+            clip,
+            &keeps,
+            &retimed_cues,
+            &shorts_dir,
+            layout_enum,
+            use_captions,
+            use_loudnorm,
+            "ffmpeg",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        rendered.push(item);
+    }
+
+    let _ = app.emit(
+        "shorts-progress",
+        ShortsProgressPayload {
+            episode_id,
+            completed: total,
+            total,
+            percent: 100.0,
+            stage: format!("Exported {} Short clips!", total),
+        },
+    );
+
+    Ok(RenderShortsResponse {
+        output_dir: shorts_dir.to_string_lossy().to_string(),
+        rendered,
+    })
+}
+
 #[derive(Serialize)]
 pub struct UploadResponse {
     pub status: String,
@@ -888,6 +1093,7 @@ pub async fn ingest_episode(
         cuts,
         chapters,
         speakers,
+        shorts: Vec::new(),
         summary,
         is_finalized: false,
         updated_at: String::new(),

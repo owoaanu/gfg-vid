@@ -11,6 +11,7 @@
   import RenderModal from './components/RenderModal.svelte';
   import SettingsModal from './components/SettingsModal.svelte';
   import BlockingLoader from './components/BlockingLoader.svelte';
+  import ShortsPanel from './components/ShortsPanel.svelte';
   import {
     listEpisodes,
     getSession,
@@ -29,6 +30,7 @@
   let episodesList = [];
   let appSettings = null;
   let filter = 'ALL';
+  let activeTab = 'cuts'; // 'cuts' | 'shorts'
   let auditionMode = true;
 
   let currentTime = 0;
@@ -239,7 +241,22 @@
     }
   }
 
+  function handleShortsChange(updatedShorts) {
+    if (!sessionData || !sessionData.state) return;
+    sessionData.state.shorts = updatedShorts;
+    sessionData = { ...sessionData };
+  }
+
+  function handlePreviewShort(sourceStartSec) {
+    auditionMode = true;
+    if (videoPlayerRef) {
+      videoPlayerRef.seek(sourceStartSec);
+      videoPlayerRef.play();
+    }
+  }
+
   $: cutsList = sessionData?.state?.cuts || [];
+  $: shortsList = sessionData?.state?.shorts || [];
   $: filteredCuts = cutsList.filter(cut => {
     if (filter === 'ALL') return true;
     return cut.category === filter;
@@ -318,6 +335,33 @@
         onAudition={handleAuditionSelection}
       />
 
+      <!-- Workspace Mode Switcher: Editorial Cuts vs Post-Cut Short-Form Studio -->
+      <div class="workspace-tabs">
+        <button
+          class="ws-tab"
+          class:active={activeTab === 'cuts'}
+          on:click={() => (activeTab = 'cuts')}
+        >
+          ✂️ Editorial Cuts ({metrics.total_cuts})
+        </button>
+        <button
+          class="ws-tab"
+          class:active={activeTab === 'shorts'}
+          on:click={() => (activeTab = 'shorts')}
+        >
+          📱 Short-Form Studio ({shortsList.length})
+        </button>
+      </div>
+
+      {#if activeTab === 'shorts'}
+        <ShortsPanel
+          episodeId={currentEpisodeId}
+          shorts={shortsList}
+          finalDurationSec={metrics.final_duration_sec}
+          onShortsChange={handleShortsChange}
+          onPreviewShort={handlePreviewShort}
+        />
+      {:else}
       <!-- Controls & Filter Toolbar -->
       <ControlsBar 
         {filter}
@@ -373,6 +417,7 @@
             {/each}
           </div>
         </section>
+      {/if}
       {/if}
     {/if}
   </main>
@@ -566,6 +611,38 @@
   }
   .btn-primary:hover {
     background: var(--accent-primary-hover);
+  }
+
+  .workspace-tabs {
+    display: inline-flex;
+    align-self: flex-start;
+    gap: 0.35rem;
+    padding: 0.25rem;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+  }
+
+  .ws-tab {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    padding: 0.45rem 0.95rem;
+    border-radius: var(--radius-sm);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .ws-tab:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .ws-tab.active {
+    background: var(--accent-primary);
+    color: #fff;
   }
 
   .font-mono {

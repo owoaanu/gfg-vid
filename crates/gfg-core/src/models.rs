@@ -126,6 +126,23 @@ impl Default for SeriesConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShortClip {
+    pub id: usize,
+    pub title: String,
+    #[serde(default)]
+    pub hook: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub score: u8,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+    #[serde(default = "default_true")]
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EpisodeReviewState {
     pub episode_id: usize,
     #[serde(default)]
@@ -145,6 +162,8 @@ pub struct EpisodeReviewState {
     pub chapters: Vec<YouTubeChapter>,
     #[serde(default)]
     pub speakers: Vec<SpeakerIntro>,
+    #[serde(default)]
+    pub shorts: Vec<ShortClip>,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]

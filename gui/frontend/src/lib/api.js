@@ -186,6 +186,38 @@ export async function getWaveform(episodeId) {
   return invokeTauri('get_waveform', { episodeId: Number(episodeId) });
 }
 
+export async function generateShorts(episodeId, count = 5) {
+  await logToTerminal('INFO', `Detecting ${count} short-form highlights for episode #${episodeId}`, 'SHORTS');
+  return invokeTauri('generate_shorts', {
+    episodeId: Number(episodeId),
+    count: Number(count),
+  });
+}
+
+export async function saveShorts(episodeId, shorts) {
+  return invokeTauri('save_shorts', {
+    episodeId: Number(episodeId),
+    shorts,
+  });
+}
+
+export async function mapEditedToSource(episodeId, editedSec) {
+  return invokeTauri('map_edited_to_source', {
+    episodeId: Number(episodeId),
+    editedSec: Number(editedSec),
+  });
+}
+
+export async function renderShorts(episodeId, options = {}) {
+  await logToTerminal('INFO', `Batch rendering selected Shorts for episode #${episodeId}`, 'SHORTS');
+  return invokeTauri('render_shorts', {
+    episodeId: Number(episodeId),
+    layout: options.layout || 'vertical_blur',
+    burnCaptions: options.burnCaptions !== undefined ? Boolean(options.burnCaptions) : true,
+    loudnorm: options.loudnorm !== undefined ? Boolean(options.loudnorm) : true,
+  });
+}
+
 export async function listenTauriEvent(eventName, handler) {
   if (typeof window === 'undefined') return () => {};
   const listen = window.__TAURI__?.event?.listen;

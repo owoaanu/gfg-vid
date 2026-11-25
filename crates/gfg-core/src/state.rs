@@ -237,6 +237,7 @@ mod tests {
             }],
             chapters: vec![],
             speakers: vec![],
+            shorts: vec![],
             summary: "Summary".into(),
             is_finalized: false,
             updated_at: "".into(),

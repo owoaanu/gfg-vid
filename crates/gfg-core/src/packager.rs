@@ -330,6 +330,7 @@ mod tests {
             cuts: vec![],
             chapters: vec![],
             speakers: vec![],
+            shorts: vec![],
             summary: "".into(),
             is_finalized: false,
             updated_at: "".into(),
