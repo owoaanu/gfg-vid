@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
-  import { listEpisodes, pickFile, uploadFile, ingestEpisode, getAppSettings, logToTerminal } from '../lib/api.js';
-  import { showBlockingLoader, hideBlockingLoader } from '../lib/tasks.js';
+  import { listEpisodes, pickFile, uploadFile, ingestEpisode, getAppSettings, logToTerminal, listenTauriEvent } from '../lib/api.js';
+  import { showBlockingLoader, updateBlockingLoader, hideBlockingLoader } from '../lib/tasks.js';
 
   export let isOpen = false;
   export let onClose = () => {};
@@ -162,8 +162,8 @@
       errorMsg = 'Please enter an episode title';
       return;
     }
-    if (!videoFile || !vttFile) {
-      errorMsg = 'Please select both a video file and a WebVTT transcript file';
+    if (!videoFile) {
+      errorMsg = 'Please select a video file (.mp4, .mov, .mkv, or .webm)';
       return;
     }
 
@@ -175,6 +175,7 @@
 
     errorMsg = '';
     isSubmitting = true;
+    let unlisten = () => {};
 
     try {
       const payload = {
@@ -184,7 +185,7 @@
         primary_speaker: primarySpeaker,
         primary_speaker_title: primarySpeakerTitle,
         video_file: videoFile,
-        vtt_file: vttFile,
+        vtt_file: vttFile.trim() ? vttFile.trim() : null,
         editorial_mode: editorialMode,
         min_silence_sec: Number(minSilenceSec),
         skip_asset_generation: false,
@@ -198,15 +199,23 @@
       }
       showBlockingLoader(
         `Ingesting & Analyzing: ${title}`,
-        'Running Gemini AI Editorial Analysis...',
-        'Synthesizing speech transcripts, identifying semantic pauses, and computing candidate jump-cut markers. UX actions are locked to prevent state conflicts.'
+        vttFile.trim() ? 'Parsing Transcript & Analyzing Cuts...' : 'Auto-Transcribing Video with Groq Whisper...',
+        'Analyzing audio waveforms, generating transcripts, and identifying candidate jump-cut markers.'
       );
 
+      unlisten = await listenTauriEvent('ingest-progress', (ev) => {
+        if (ev && ev.stage) {
+          updateBlockingLoader(ev.stage, ev.subtext || null);
+        }
+      });
+
       const result = await ingestEpisode(payload);
+      unlisten();
       hideBlockingLoader();
       onIngestSuccess(result);
       onClose();
     } catch (err) {
+      unlisten();
       hideBlockingLoader();
       errorMsg = err.message || String(err);
       if (dialogEl && !dialogEl.open) {
@@ -294,7 +303,7 @@
         <!-- Native WebVTT Transcript Selection Card -->
         <div class="form-group full-width file-picker-card">
           <div class="card-header-bar">
-            <span class="field-title">📄 WebVTT Transcript (.vtt)</span>
+            <span class="field-title">📄 WebVTT Transcript (.vtt) — Optional (Auto-transcribed via Groq Whisper if blank)</span>
             <button type="button" class="btn-native-action" on:click={selectNativeVtt}>
               📂 Browse System...
             </button>
@@ -309,7 +318,7 @@
             <div class="path-input-group">
               <input 
                 type="text" 
-                placeholder="Click 'Browse System...' or drop .vtt transcript here" 
+                placeholder="Leave blank to auto-transcribe from video, or select an existing .vtt file" 
                 bind:value={vttFile} 
                 on:input={() => parseMetadataFromPath(vttFile, false)}
               />

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
 use gfg_core::assets::AssetGenerator;
+use gfg_core::audio::AudioAnalyzer;
 use gfg_core::config::ConfigManager;
 use gfg_core::gemini::GeminiAnalyzer;
 use gfg_core::media::{extract_waveform_peaks, probe_media, MediaInfo, WaveformData};
@@ -18,6 +19,7 @@ use gfg_core::timeline::{
     calculate_keep_ranges, format_ass, format_srt, retime_chapters_to_timeline,
     retime_cues_to_timeline,
 };
+use gfg_core::transcribe::GroqTranscriber;
 use gfg_core::vtt::{
     detect_mechanical_cuts, generate_editorial_transcript_text, parse_vtt_file,
     seconds_to_timestamp,
@@ -606,7 +608,8 @@ pub struct FilesResponse {
 
 #[derive(Deserialize)]
 pub struct IngestPayload {
-    pub vtt_file: String,
+    #[serde(default)]
+    pub vtt_file: Option<String>,
     pub video_file: String,
     pub episode_id: usize,
     pub title: String,
@@ -615,6 +618,12 @@ pub struct IngestPayload {
     pub primary_speaker_title: Option<String>,
     pub editorial_mode: Option<String>,
     pub min_silence_sec: Option<f64>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct IngestProgressPayload {
+    pub stage: String,
+    pub subtext: String,
 }
 
 #[tauri::command]
@@ -681,22 +690,21 @@ pub fn list_input_files() -> Result<FilesResponse, String> {
 }
 
 #[tauri::command]
-pub async fn ingest_episode(payload: IngestPayload) -> Result<SessionResponse, String> {
-    // 0. Resolve VTT path
-    let vtt_path = {
-        let p = PathBuf::from(&payload.vtt_file);
-        if p.exists() {
-            p
-        } else if Path::new("input").join(&payload.vtt_file).exists() {
-            Path::new("input").join(&payload.vtt_file)
-        } else if Path::new("input/uploads").join(&payload.vtt_file).exists() {
-            Path::new("input/uploads").join(&payload.vtt_file)
-        } else {
-            return Err(format!("VTT file not found: {}", payload.vtt_file));
-        }
+pub async fn ingest_episode(
+    app: tauri::AppHandle,
+    payload: IngestPayload,
+) -> Result<SessionResponse, String> {
+    let emit_stage = |stage: &str, subtext: &str| {
+        let _ = app.emit(
+            "ingest-progress",
+            IngestProgressPayload {
+                stage: stage.to_string(),
+                subtext: subtext.to_string(),
+            },
+        );
     };
 
-    // Resolve Video path
+    // 0. Resolve Video path first (video is always required)
     let video_path = {
         let p = PathBuf::from(&payload.video_file);
         if p.exists() {
@@ -710,7 +718,57 @@ pub async fn ingest_episode(payload: IngestPayload) -> Result<SessionResponse, S
         }
     };
 
-    // 1. Parse VTT
+    let app_settings = get_app_settings().unwrap_or_default();
+
+    // 1. Resolve VTT path OR auto-transcribe directly from the video via Groq Whisper
+    let provided_vtt = payload
+        .vtt_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let vtt_path = if let Some(vtt_str) = provided_vtt {
+        let p = PathBuf::from(vtt_str);
+        if p.exists() {
+            p
+        } else if Path::new("input").join(vtt_str).exists() {
+            Path::new("input").join(vtt_str)
+        } else if Path::new("input/uploads").join(vtt_str).exists() {
+            Path::new("input/uploads").join(vtt_str)
+        } else {
+            return Err(format!("VTT file not found: {}", vtt_str));
+        }
+    } else {
+        emit_stage(
+            "Auto-Transcribing Video (Groq Whisper)...",
+            "Extracting lightweight mono audio and generating millisecond-aligned subtitles ($0 free tier).",
+        );
+        let groq_key = if !app_settings.groq_api_key.trim().is_empty() {
+            app_settings.groq_api_key.trim().to_string()
+        } else {
+            std::env::var("GROQ_API_KEY").unwrap_or_default()
+        };
+        let transcriber = GroqTranscriber::new(groq_key, None);
+        let app_clone = app.clone();
+        transcriber
+            .transcribe_media(&video_path, None, false, move |stage| {
+                let _ = app_clone.emit(
+                    "ingest-progress",
+                    IngestProgressPayload {
+                        stage: stage.to_string(),
+                        subtext: "Transcript will be cached locally so this episode is never transcribed twice.".to_string(),
+                    },
+                );
+            })
+            .await
+            .map_err(|e| format!("Auto-transcription failed: {}", e))?
+    };
+
+    // 2. Parse VTT & Probe True Video Duration
+    emit_stage(
+        "Parsing Transcript & Probing Media...",
+        "Reading exact video FPS, resolution, and cue boundaries.",
+    );
     let cues = parse_vtt_file(&vtt_path).map_err(|e| format!("Failed to parse WebVTT: {}", e))?;
     if cues.is_empty() {
         return Err("No cues found in WebVTT transcript".to_string());
@@ -722,24 +780,47 @@ pub async fn ingest_episode(payload: IngestPayload) -> Result<SessionResponse, S
         .map(|m| m.duration_sec)
         .unwrap_or(0.0);
     let total_duration = probed_duration.max(vtt_duration);
-    let min_silence = payload.min_silence_sec.unwrap_or(1.5);
+    let min_silence = payload.min_silence_sec.unwrap_or(app_settings.min_silence_sec);
 
-    // 2. Extract Mechanical Cuts
+    // 3. Extract Mechanical Cuts (VTT pauses/stutters + FFmpeg acoustic silences & fillers)
+    emit_stage(
+        "Analyzing Acoustic Silences & Fillers...",
+        "Scanning audio waveform for dead air, pauses, stutters, and filler words.",
+    );
     let mut cuts = detect_mechanical_cuts(&cues, min_silence, true);
+    let audio_analyzer = AudioAnalyzer::default();
+    let filler_cuts = audio_analyzer.detect_filler_words(&cues);
+    cuts.extend(filler_cuts);
+    if let Ok(acoustic_silences) = audio_analyzer
+        .detect_acoustic_silences(&video_path, min_silence, -32.0)
+        .await
+    {
+        cuts = audio_analyzer.reconcile_cuts(&cuts, &acoustic_silences, 1.0);
+    }
 
-    // 3. Optional Gemini AI Analysis
-    let analyzer = GeminiAnalyzer::default();
+    // 4. Optional Gemini AI Semantic Editorial Analysis
+    let gemini_key = if !app_settings.gemini_api_key.trim().is_empty() {
+        Some(app_settings.gemini_api_key.trim().to_string())
+    } else {
+        std::env::var("GEMINI_API_KEY").ok()
+    };
+    let analyzer = GeminiAnalyzer::new(gemini_key, None, None);
     let mut chapters = Vec::new();
     let mut speakers = Vec::new();
+    let mut summary = String::new();
     let ed_mode = payload
         .editorial_mode
         .unwrap_or_else(|| "descript_aggressive".to_string());
     let series_name = payload
         .series_name
         .clone()
-        .unwrap_or_else(|| "Webinar Series".to_string());
+        .unwrap_or_else(|| app_settings.project_name.clone());
 
     if analyzer.api_key.is_some() {
+        emit_stage(
+            "Running Gemini AI Editorial Analysis...",
+            "Identifying technical glitches, repetitive retakes, chapters, and speaker introductions.",
+        );
         let transcript = generate_editorial_transcript_text(&cues, true);
         if let Ok(analysis) = analyzer
             .analyze_transcript(
@@ -753,12 +834,12 @@ pub async fn ingest_episode(payload: IngestPayload) -> Result<SessionResponse, S
             )
             .await
         {
-            // Merge semantic cuts
             for sem_cut in analysis.cuts {
                 cuts.push(sem_cut);
             }
             chapters = analysis.chapters;
             speakers = analysis.speakers;
+            summary = analysis.summary;
         }
     }
 
@@ -794,7 +875,7 @@ pub async fn ingest_episode(payload: IngestPayload) -> Result<SessionResponse, S
         c.id = idx + 1;
     }
 
-    // 4. Create and Save EpisodeReviewState
+    // 5. Create and Save EpisodeReviewState
     let mut state = EpisodeReviewState {
         episode_id: payload.episode_id,
         title: payload.title,
@@ -802,12 +883,12 @@ pub async fn ingest_episode(payload: IngestPayload) -> Result<SessionResponse, S
         video_file: video_path.to_string_lossy().to_string(),
         vtt_file: vtt_path.to_string_lossy().to_string(),
         total_duration_sec: total_duration,
-        padding_sec: 0.25,
+        padding_sec: app_settings.default_padding_sec,
         skip_asset_generation: false,
         cuts,
         chapters,
         speakers,
-        summary: String::new(),
+        summary,
         is_finalized: false,
         updated_at: String::new(),
     };
@@ -907,12 +988,15 @@ pub struct AppSettings {
     pub default_export_format: String,
     pub default_render_quality: String,
     pub gemini_api_key: String,
+    #[serde(default)]
+    pub groq_api_key: String,
     pub branding_template_svg: String,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         let key = std::env::var("GEMINI_API_KEY").unwrap_or_default();
+        let groq_key = std::env::var("GROQ_API_KEY").unwrap_or_default();
         Self {
             project_name: "Video Production Project".to_string(),
             default_speaker_name: "".to_string(),
@@ -925,6 +1009,7 @@ impl Default for AppSettings {
             default_export_format: "all".to_string(),
             default_render_quality: "draft".to_string(),
             gemini_api_key: key,
+            groq_api_key: groq_key,
             branding_template_svg: "templates/lower_third_template.svg".to_string(),
         }
     }
@@ -945,6 +1030,11 @@ pub fn get_app_settings() -> Result<AppSettings, String> {
                         settings.gemini_api_key = env_k;
                     }
                 }
+                if settings.groq_api_key.is_empty() {
+                    if let Ok(env_g) = std::env::var("GROQ_API_KEY") {
+                        settings.groq_api_key = env_g;
+                    }
+                }
                 return Ok(settings);
             }
         }
@@ -961,6 +1051,9 @@ pub fn save_app_settings(settings: AppSettings) -> Result<AppSettings, String> {
 
     if !settings.gemini_api_key.trim().is_empty() {
         std::env::set_var("GEMINI_API_KEY", settings.gemini_api_key.trim());
+    }
+    if !settings.groq_api_key.trim().is_empty() {
+        std::env::set_var("GROQ_API_KEY", settings.groq_api_key.trim());
     }
 
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;

@@ -8,6 +8,7 @@ pub mod packager;
 pub mod render;
 pub mod state;
 pub mod timeline;
+pub mod transcribe;
 pub mod vtt;
 
 pub use models::*;

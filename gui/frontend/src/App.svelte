@@ -282,7 +282,7 @@
       <div class="empty-state-card">
         <div class="empty-icon">🎬</div>
         <h2>No Active Review Session</h2>
-        <p>Upload your video recording (.mp4, .mov, .mkv, .webm) and WebVTT transcript to begin automated jump cut detection and editorial review.</p>
+        <p>Drop in a raw video recording (.mp4, .mov, .mkv, .webm) — transcripts are generated automatically via Groq Whisper, or attach your own .vtt file.</p>
         <button class="btn btn-primary" on:click={() => isIngestOpen = true}>
           ⚡ Ingest & Analyze Video
         </button>

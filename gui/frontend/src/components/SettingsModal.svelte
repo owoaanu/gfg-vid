@@ -18,10 +18,12 @@
     default_export_format: 'all',
     default_render_quality: 'draft',
     gemini_api_key: '',
+    groq_api_key: '',
     branding_template_svg: 'templates/lower_third_template.svg'
   };
 
   let showApiKey = false;
+  let showGroqKey = false;
   let isSaving = false;
   let saveSuccess = false;
   let errorMsg = '';
@@ -320,7 +322,31 @@
               </button>
             </div>
             <span class="field-hint">
-              Required for smart semantic editorial cuts, filler word trimming, and chapter generation. Stored locally on your machine.
+              Required for smart semantic editorial cuts, chapters, and short-form highlight selection. Stored locally on your machine.
+            </span>
+          </div>
+
+          <div class="form-group full-width">
+            <label for="setGroqKey">Groq API Key (Free Whisper Large v3 Turbo Auto-Transcription)</label>
+            <div class="input-with-button">
+              <input 
+                id="setGroqKey" 
+                type={showGroqKey ? 'text' : 'password'} 
+                placeholder="gsk_..." 
+                bind:value={settings.groq_api_key} 
+                class="font-mono"
+              />
+              <button 
+                type="button" 
+                class="btn-input-addon" 
+                on:click={() => showGroqKey = !showGroqKey}
+                title={showGroqKey ? 'Hide Key' : 'Show Key'}
+              >
+                {showGroqKey ? '🙈 Hide' : '👁️ Show'}
+              </button>
+            </div>
+            <span class="field-hint">
+              Free at console.groq.com ($0, no GPU needed). Enables drop-in .mp4 ingestion with zero manual .vtt file — auto-falls back from whisper-large-v3-turbo to whisper-large-v3 if hourly limits are hit.
             </span>
           </div>
         </div>
