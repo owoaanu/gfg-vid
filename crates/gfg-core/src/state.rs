@@ -107,11 +107,11 @@ impl StateStore {
         if start_sec >= end_sec {
             return Err(anyhow!("start_sec ({}) must be strictly less than end_sec ({})", start_sec, end_sec));
         }
-        if start_sec < 0.0 || end_sec > state.total_duration_sec {
-            return Err(anyhow!(
-                "Cut interval [{:.2}, {:.2}] exceeds episode duration bounds [0.0, {:.2}]",
-                start_sec, end_sec, state.total_duration_sec
-            ));
+        if start_sec < 0.0 {
+            return Err(anyhow!("start_sec ({:.2}) cannot be negative", start_sec));
+        }
+        if end_sec > state.total_duration_sec {
+            state.total_duration_sec = end_sec;
         }
 
         let next_id = state.cuts.iter().map(|c| c.id).max().unwrap_or(0) + 1;
@@ -172,14 +172,14 @@ impl StateStore {
         let mut custom_count = 0;
 
         for cut in &state.cuts {
+            match cut.category {
+                CutCategory::Technical => tech_count += 1,
+                CutCategory::Custom => custom_count += 1,
+                CutCategory::Semantic => sem_count += 1,
+            }
+
             if cut.approved {
                 approved_count += 1;
-                match cut.category {
-                    CutCategory::Technical => tech_count += 1,
-                    CutCategory::Custom => custom_count += 1,
-                    CutCategory::Semantic => sem_count += 1,
-                }
-
                 let c_start = cut.start_sec + pad;
                 let c_end = cut.end_sec - pad;
                 if c_end > c_start {

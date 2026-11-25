@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { listInputFiles, listEpisodes, pickFile, uploadFile, ingestEpisode, getAppSettings, logToTerminal } from '../lib/api.js';
+  import { listEpisodes, pickFile, uploadFile, ingestEpisode, getAppSettings, logToTerminal } from '../lib/api.js';
   import { showBlockingLoader, hideBlockingLoader } from '../lib/tasks.js';
 
   export let isOpen = false;
@@ -18,9 +18,6 @@
   let editorialMode = 'descript_aggressive';
   let minSilenceSec = 1.5;
 
-  let availableVideos = [];
-  let availableTranscripts = [];
-
   let isSubmitting = false;
   let errorMsg = '';
 
@@ -28,8 +25,11 @@
 
   $: if (dialogEl) {
     if (isOpen && !dialogEl.open) {
+      title = '';
+      videoFile = '';
+      vttFile = '';
+      errorMsg = '';
       dialogEl.showModal();
-      fetchFiles();
       determineNextEpisodeId();
       loadDefaultSettings();
     } else if (!isOpen && dialogEl.open) {
@@ -48,16 +48,6 @@
       }
     } catch (err) {
       console.warn('Failed loading app settings into IngestModal:', err);
-    }
-  }
-
-  async function fetchFiles() {
-    try {
-      const data = await listInputFiles();
-      availableVideos = data.videos || [];
-      availableTranscripts = data.transcripts || [];
-    } catch (err) {
-      console.error(err);
     }
   }
 
@@ -298,22 +288,6 @@
                 <button type="button" class="btn-clear" on:click={() => videoFile = ''} title="Clear path">✕</button>
               {/if}
             </div>
-
-            {#if availableVideos.length > 0}
-              <div class="chips-container">
-                <span class="chips-label">Workspace Files:</span>
-                {#each availableVideos as vid}
-                  <button 
-                    type="button" 
-                    class="chip" 
-                    class:active={videoFile === vid}
-                    on:click={() => { videoFile = vid; parseMetadataFromPath(vid, true); }}
-                  >
-                    {vid}
-                  </button>
-                {/each}
-              </div>
-            {/if}
           </div>
         </div>
 
@@ -343,22 +317,6 @@
                 <button type="button" class="btn-clear" on:click={() => vttFile = ''} title="Clear path">✕</button>
               {/if}
             </div>
-
-            {#if availableTranscripts.length > 0}
-              <div class="chips-container">
-                <span class="chips-label">Workspace Files:</span>
-                {#each availableTranscripts as vtt}
-                  <button 
-                    type="button" 
-                    class="chip" 
-                    class:active={vttFile === vtt}
-                    on:click={() => { vttFile = vtt; parseMetadataFromPath(vtt, false); }}
-                  >
-                    {vtt}
-                  </button>
-                {/each}
-              </div>
-            {/if}
           </div>
         </div>
 
@@ -633,45 +591,6 @@
 
   .btn-clear:hover {
     color: var(--text-primary);
-  }
-
-  /* Workspace Chips */
-  .chips-container {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.4rem;
-    padding-top: 0.2rem;
-  }
-
-  .chips-label {
-    font-size: 0.72rem;
-    color: var(--text-muted);
-    font-weight: 500;
-  }
-
-  .chip {
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: var(--text-secondary);
-    padding: 0.2rem 0.55rem;
-    border-radius: var(--radius-sm);
-    font-size: 0.75rem;
-    font-family: monospace;
-    cursor: pointer;
-    transition: all 0.15s ease;
-  }
-
-  .chip:hover {
-    background: rgba(255, 255, 255, 0.12);
-    color: var(--text-primary);
-    border-color: rgba(255, 255, 255, 0.2);
-  }
-
-  .chip.active {
-    background: rgba(99, 102, 241, 0.2);
-    border-color: var(--accent-primary);
-    color: var(--accent-primary);
   }
 
   .modal-footer {

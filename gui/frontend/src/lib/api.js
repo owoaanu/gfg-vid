@@ -66,7 +66,7 @@ export async function listEpisodes() {
 
 export async function getSession(episodeId) {
   const id = Number(episodeId);
-  if (isNaN(id) || id <= 0) {
+  if (isNaN(id) || id < 0) {
     throw new Error(`Invalid episode ID: ${episodeId}`);
   }
   await logToTerminal('INFO', `Loading session for episode #${id}`, 'SESSION');
@@ -120,35 +120,35 @@ export async function toggleCut(episodeId, cutId, approved) {
     cutId: Number(cutId),
     approved
   });
-  return { approved: res };
+  return { approved: res.approved, metrics: res.metrics };
 }
 
 export async function bulkToggle(episodeId, category, approved) {
-  await invokeTauri('bulk_toggle', {
+  const metrics = await invokeTauri('bulk_toggle', {
     episodeId: Number(episodeId),
     category: category ? category.toUpperCase() : null,
     approved
   });
-  return { status: 'success' };
+  return { status: 'success', metrics };
 }
 
 export async function addCustomCut(episodeId, cutData) {
   return invokeTauri('add_custom_cut', {
     episodeId: Number(episodeId),
-    startSec: cutData.start_sec,
-    endSec: cutData.end_sec,
-    reason: cutData.reason,
-    transcriptSnippet: cutData.transcript_snippet,
-    approved: cutData.approved
+    startSec: Number(cutData.start_sec),
+    endSec: Number(cutData.end_sec),
+    reason: String(cutData.reason || 'Manual custom cut'),
+    transcriptSnippet: String(cutData.transcript_snippet || ''),
+    approved: cutData.approved !== undefined ? Boolean(cutData.approved) : true
   });
 }
 
 export async function deleteCut(episodeId, cutId) {
-  await invokeTauri('delete_cut', {
+  const metrics = await invokeTauri('delete_cut', {
     episodeId: Number(episodeId),
     cutId: Number(cutId)
   });
-  return { status: 'success' };
+  return { status: 'success', metrics };
 }
 
 export async function updateSettings(episodeId, paddingSec, skipAssets) {

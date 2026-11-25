@@ -1,19 +1,8 @@
-# Python
-.venv/
-env/
-venv/
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.pytest_cache/
-.coverage
-htmlcov/
-
 # Environment and secrets
 .env
 .env.*
 !.env.example
+config/settings.json
 
 # Pipeline runtime cache and build outputs
 cache/

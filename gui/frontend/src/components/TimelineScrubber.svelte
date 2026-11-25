@@ -326,6 +326,7 @@
         end_sec: Number(selEndClamped.toFixed(3)),
         category: 'CUSTOM',
         reason: customReason.trim() || 'Manual custom cut',
+        transcript_snippet: '',
         approved: true
       });
       clearSelection();

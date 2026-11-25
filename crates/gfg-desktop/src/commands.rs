@@ -78,8 +78,24 @@ pub fn get_session(episode_id: usize) -> Result<SessionResponse, String> {
     })
 }
 
+#[derive(Serialize)]
+pub struct ToggleCutResponse {
+    pub approved: bool,
+    pub metrics: ReviewMetrics,
+}
+
+#[derive(Serialize)]
+pub struct AddCutResponse {
+    pub cut: CutSegment,
+    pub metrics: ReviewMetrics,
+}
+
 #[tauri::command]
-pub fn toggle_cut(episode_id: usize, cut_id: usize, approved: Option<bool>) -> Result<bool, String> {
+pub fn toggle_cut(
+    episode_id: usize,
+    cut_id: usize,
+    approved: Option<bool>,
+) -> Result<ToggleCutResponse, String> {
     let store = StateStore::default();
     let mut state = store
         .load_state(episode_id)
@@ -90,7 +106,11 @@ pub fn toggle_cut(episode_id: usize, cut_id: usize, approved: Option<bool>) -> R
         .toggle_cut_approval(&mut state, cut_id, approved)
         .map_err(|e| e.to_string())?;
 
-    Ok(res)
+    let metrics = store.calculate_metrics(&state);
+    Ok(ToggleCutResponse {
+        approved: res,
+        metrics,
+    })
 }
 
 #[tauri::command]
@@ -98,7 +118,7 @@ pub fn bulk_toggle(
     episode_id: usize,
     category: Option<String>,
     approved: bool,
-) -> Result<(), String> {
+) -> Result<ReviewMetrics, String> {
     let store = StateStore::default();
     let mut state = store
         .load_state(episode_id)
@@ -116,7 +136,8 @@ pub fn bulk_toggle(
         .bulk_set_approval(&mut state, cat_enum, approved)
         .map_err(|e| e.to_string())?;
 
-    Ok(())
+    let metrics = store.calculate_metrics(&state);
+    Ok(metrics)
 }
 
 #[tauri::command]
@@ -124,10 +145,10 @@ pub fn add_custom_cut(
     episode_id: usize,
     start_sec: f64,
     end_sec: f64,
-    reason: String,
-    transcript_snippet: String,
-    approved: bool,
-) -> Result<CutSegment, String> {
+    reason: Option<String>,
+    transcript_snippet: Option<String>,
+    approved: Option<bool>,
+) -> Result<AddCutResponse, String> {
     let store = StateStore::default();
     let mut state = store
         .load_state(episode_id)
@@ -140,17 +161,18 @@ pub fn add_custom_cut(
             start_sec,
             end_sec,
             CutCategory::Custom,
-            reason,
-            transcript_snippet,
-            approved,
+            reason.unwrap_or_else(|| "Manual custom cut".to_string()),
+            transcript_snippet.unwrap_or_default(),
+            approved.unwrap_or(true),
         )
         .map_err(|e| e.to_string())?;
 
-    Ok(cut)
+    let metrics = store.calculate_metrics(&state);
+    Ok(AddCutResponse { cut, metrics })
 }
 
 #[tauri::command]
-pub fn delete_cut(episode_id: usize, cut_id: usize) -> Result<(), String> {
+pub fn delete_cut(episode_id: usize, cut_id: usize) -> Result<ReviewMetrics, String> {
     let store = StateStore::default();
     let mut state = store
         .load_state(episode_id)
@@ -161,7 +183,8 @@ pub fn delete_cut(episode_id: usize, cut_id: usize) -> Result<(), String> {
         .delete_cut(&mut state, cut_id)
         .map_err(|e| e.to_string())?;
 
-    Ok(())
+    let metrics = store.calculate_metrics(&state);
+    Ok(metrics)
 }
 
 #[tauri::command]
@@ -230,7 +253,7 @@ pub fn list_episodes() -> Result<Vec<EpisodeSummary>, String> {
 }
 
 #[tauri::command]
-pub fn finalize_project(
+pub async fn finalize_project(
     episode_id: usize,
     format: Option<String>,
     bundle_mode: Option<String>,
@@ -246,11 +269,16 @@ pub fn finalize_project(
     let ep_config = config_mgr.get_episode_config(episode_id).map_err(|e| e.to_string())?;
     let series_config = config_mgr.load_series_config().unwrap_or_default();
 
+    let app_settings = get_app_settings().unwrap_or_default();
     let out_dir = PathBuf::from(
-        ep_config
-            .as_ref()
-            .map(|c| c.output_dir.clone())
-            .unwrap_or_else(|| "output".to_string()),
+        if !app_settings.output_dir.trim().is_empty() && app_settings.output_dir != "output" {
+            app_settings.output_dir.clone()
+        } else {
+            ep_config
+                .as_ref()
+                .map(|c| c.output_dir.clone())
+                .unwrap_or_else(|| app_settings.output_dir.clone())
+        },
     );
     let _ = fs::create_dir_all(&out_dir);
 
@@ -353,8 +381,10 @@ pub fn finalize_project(
         .map_err(|e| e.to_string())?;
 
     state.is_finalized = true;
-    if let Some(dest_video) = res.dest_video {
-        state.video_file = dest_video;
+    if !Path::new(&state.video_file).exists() {
+        if let Some(dest_video) = res.dest_video {
+            state.video_file = dest_video;
+        }
     }
     let _ = store.save_state(&mut state);
 
@@ -375,11 +405,16 @@ pub async fn render_mp4(episode_id: usize, quality: Option<String>) -> Result<St
 
     let config_mgr = ConfigManager::default();
     let ep_config = config_mgr.get_episode_config(episode_id).map_err(|e| e.to_string())?;
+    let app_settings = get_app_settings().unwrap_or_default();
     let out_dir = PathBuf::from(
-        ep_config
-            .as_ref()
-            .map(|c| c.output_dir.clone())
-            .unwrap_or_else(|| "output".to_string()),
+        if !app_settings.output_dir.trim().is_empty() && app_settings.output_dir != "output" {
+            app_settings.output_dir.clone()
+        } else {
+            ep_config
+                .as_ref()
+                .map(|c| c.output_dir.clone())
+                .unwrap_or_else(|| app_settings.output_dir.clone())
+        },
     );
     let _ = fs::create_dir_all(&out_dir);
 

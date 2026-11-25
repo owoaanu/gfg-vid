@@ -48,13 +48,10 @@
     }
 
     await fetchEpisodesList();
-    if (episodesList && episodesList.length > 0) {
-      const latestEp = episodesList[episodesList.length - 1];
-      await loadSession(latestEp.episode_id);
-    } else {
-      isIngestOpen = true;
-      isLoading = false;
-    }
+    // Always start in an empty state until the user explicitly selects or ingests an episode
+    currentEpisodeId = null;
+    sessionData = null;
+    isLoading = false;
   });
 
   function handleSettingsSave(newSettings) {
@@ -75,8 +72,15 @@
   }
 
   async function loadSession(epId) {
+    if (epId === null || epId === undefined || epId === '') {
+      currentEpisodeId = null;
+      sessionData = null;
+      isLoading = false;
+      return;
+    }
+
     const validId = Number(epId);
-    if (isNaN(validId) || validId <= 0) {
+    if (isNaN(validId) || validId < 0) {
       console.warn(`Invalid episode ID '${epId}' passed to loadSession`);
       return;
     }
@@ -89,6 +93,7 @@
       console.warn(`No session exists for Episode #${validId}:`, err);
       isIngestOpen = true;
       sessionData = null;
+      currentEpisodeId = null;
     } finally {
       isLoading = false;
     }
@@ -110,13 +115,13 @@
   async function handleBulkAction(category, approved) {
     if (!sessionData) return;
     try {
-      await bulkToggle(currentEpisodeId, category, approved);
+      const data = await bulkToggle(currentEpisodeId, category, approved);
       sessionData.state.cuts.forEach(c => {
         if (!category || c.category === category) {
           c.approved = approved;
         }
       });
-      // Refresh session data or trigger re-render
+      if (data?.metrics) sessionData.metrics = data.metrics;
       sessionData = { ...sessionData };
     } catch (err) {
       console.error('Failed to apply bulk cut action:', err);
@@ -150,21 +155,25 @@
   async function handleAddCustomCut(cutData) {
     if (!sessionData) return;
     try {
-      const newCut = await addCustomCut(currentEpisodeId, cutData);
+      const res = await addCustomCut(currentEpisodeId, cutData);
+      const newCut = res.cut || res;
       sessionData.state.cuts.push(newCut);
       sessionData.state.cuts.sort((a, b) => a.start_sec - b.start_sec);
+      if (res.metrics) sessionData.metrics = res.metrics;
       sessionData = { ...sessionData };
     } catch (err) {
       console.error('Failed to add custom cut:', err);
-      alert('Failed to add custom cut');
+      alert(`Failed to add custom cut: ${err.message || err}`);
+      throw err;
     }
   }
 
   async function handleDeleteCut(cutId) {
     if (!sessionData) return;
     try {
-      await deleteCut(currentEpisodeId, cutId);
+      const data = await deleteCut(currentEpisodeId, cutId);
       sessionData.state.cuts = sessionData.state.cuts.filter(c => c.cut_id !== cutId && c.id !== cutId);
+      if (data?.metrics) sessionData.metrics = data.metrics;
       sessionData = { ...sessionData };
     } catch (err) {
       console.error('Failed to delete cut:', err);

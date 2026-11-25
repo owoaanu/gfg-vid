@@ -33,13 +33,17 @@
       <div class="divider"></div>
 
       <div class="episode-info">
-        {#if episodesList && episodesList.length > 1}
+        {#if episodesList && episodesList.length > 0}
           <div class="episode-dropdown-wrap">
             <select 
               class="episode-select" 
-              value={currentEpisodeId} 
-              on:change={(e) => onSelectEpisode(Number(e.target.value))}
+              value={currentEpisodeId ?? ''} 
+              on:change={(e) => {
+                const val = e.target.value;
+                onSelectEpisode(val === '' ? null : Number(val));
+              }}
             >
+              <option value="">No Session Active</option>
               {#each episodesList as ep}
                 <option value={ep.episode_id}>
                   Ep #{ep.episode_id}: {ep.title}
