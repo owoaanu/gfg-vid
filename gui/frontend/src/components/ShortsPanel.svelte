@@ -1,24 +1,56 @@
 <script>
+  import { onMount } from 'svelte';
   import {
     generateShorts,
     saveShorts,
     renderShorts,
     mapEditedToSource,
+    extractPreviewFrame,
+    saveShortCrop,
+    readImageDataUrl,
+    getAppSettings,
+    pickFile,
     listenTauriEvent,
   } from '../lib/api.js';
   import { runBackgroundTask } from '../lib/tasks.js';
   import { formatDuration } from '../lib/utils.js';
 
   export let episodeId = 1;
+  export let episodeTitle = '';
+  export let currentTime = 0;
   export let shorts = [];
+  export let savedCrop = null;
   export let finalDurationSec = 0;
   export let onShortsChange = (updated) => {};
+  export let onCropChange = (crop) => {};
   export let onPreviewShort = (sourceStartSec) => {};
 
   let targetCount = 5;
-  let layout = 'vertical_blur';
+  let layout = 'branded_card';
   let burnCaptions = true;
+  let subtitleStyle = 'static'; // 'static' | 'highlight'
   let loudnorm = true;
+
+  // Branded Card Designer state
+  let orgName = 'God-First Generation';
+  let seriesHashtag = '#MRG1010';
+  let cardTitle = '';
+  let logoPath = '';
+  let logoDataUrl = '';
+  let bgImagePath = '';
+  let bgImageDataUrl = '';
+  let bgColor = '#12601F';
+  let showDesigner = true;
+
+  // Convener Frame Cropper state (normalized 0..1)
+  let crop = { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+  let frameDataUrl = '';
+  let isLoadingFrame = false;
+  let cropContainerEl;
+  let previewCanvasEl;
+  let loadedFrameImg = null;
+  let isDraggingCrop = false;
+  let dragStart = null;
 
   let isDetecting = false;
   let isRendering = false;
@@ -32,6 +64,209 @@
   let newEnd = 45;
 
   $: selectedCount = shorts.filter((s) => s.selected).length;
+  $: displayTag = seriesHashtag.trim()
+    ? `${seriesHashtag.trim().toUpperCase()} - EPISODE ${episodeId}`
+    : `EPISODE ${episodeId}`;
+  $: displayCardTitle = (cardTitle || episodeTitle || 'EPISODE TITLE').trim().toUpperCase();
+  $: sampleCaption =
+    shorts.find((s) => s.selected && s.hook)?.hook ||
+    "So don't ignore the present for something that is futuristic, a promise that is futuristic.";
+
+  onMount(async () => {
+    cardTitle = episodeTitle || '';
+    if (savedCrop) {
+      crop = { ...savedCrop };
+    }
+    await loadBrandingDefaults();
+    await grabFrame(null);
+  });
+
+  // Sync card title & saved crop if episode changes
+  let lastEpId = episodeId;
+  $: if (episodeId !== lastEpId) {
+    lastEpId = episodeId;
+    cardTitle = episodeTitle || '';
+    crop = savedCrop ? { ...savedCrop } : { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+    grabFrame(null);
+  }
+
+  async function loadBrandingDefaults() {
+    try {
+      const cfg = await getAppSettings();
+      if (!cfg) return;
+      if (cfg.project_name) orgName = cfg.project_name;
+      if (cfg.series_hashtag) seriesHashtag = cfg.series_hashtag;
+      if (cfg.short_bg_color) bgColor = cfg.short_bg_color;
+      if (cfg.short_subtitle_style) subtitleStyle = cfg.short_subtitle_style;
+      if (cfg.loudnorm !== undefined) loudnorm = Boolean(cfg.loudnorm);
+      if (cfg.org_logo_path) {
+        logoPath = cfg.org_logo_path;
+        await refreshLogoPreview(logoPath);
+      }
+      if (cfg.short_bg_image_path) {
+        bgImagePath = cfg.short_bg_image_path;
+        await refreshBgPreview(bgImagePath);
+      }
+    } catch (e) {
+      console.warn('Failed to load branding defaults:', e);
+    }
+  }
+
+  async function refreshLogoPreview(path) {
+    if (!path || !path.trim()) {
+      logoDataUrl = '';
+      return;
+    }
+    try {
+      logoDataUrl = await readImageDataUrl(path);
+    } catch {
+      logoDataUrl = '';
+    }
+  }
+
+  async function refreshBgPreview(path) {
+    if (!path || !path.trim()) {
+      bgImageDataUrl = '';
+      return;
+    }
+    try {
+      bgImageDataUrl = await readImageDataUrl(path);
+    } catch {
+      bgImageDataUrl = '';
+    }
+  }
+
+  async function handleBrowseLogo() {
+    try {
+      const p = await pickFile('Select Organization Logo (PNG or SVG)', ['png', 'svg', 'jpg', 'jpeg', 'webp']);
+      if (p) {
+        logoPath = p;
+        await refreshLogoPreview(p);
+      }
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    }
+  }
+
+  async function handleBrowseBgImage() {
+    try {
+      const p = await pickFile('Select Custom 9:16 Background Image', ['png', 'jpg', 'jpeg', 'webp', 'svg']);
+      if (p) {
+        bgImagePath = p;
+        await refreshBgPreview(p);
+      }
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    }
+  }
+
+  async function grabFrame(ts = null) {
+    isLoadingFrame = true;
+    try {
+      frameDataUrl = await extractPreviewFrame(episodeId, ts);
+      const img = new Image();
+      img.onload = () => {
+        loadedFrameImg = img;
+        drawCroppedVideoPreview();
+      };
+      img.src = frameDataUrl;
+    } catch (err) {
+      console.warn('Preview frame extraction failed:', err);
+    } finally {
+      isLoadingFrame = false;
+    }
+  }
+
+  $: if (previewCanvasEl && loadedFrameImg && crop) {
+    drawCroppedVideoPreview();
+  }
+
+  function drawCroppedVideoPreview() {
+    if (!previewCanvasEl || !loadedFrameImg) return;
+    const cw = previewCanvasEl.width;
+    const ch = previewCanvasEl.height;
+    const ctx = previewCanvasEl.getContext('2d');
+    if (!ctx) return;
+
+    const iw = loadedFrameImg.naturalWidth || 960;
+    const ih = loadedFrameImg.naturalHeight || 540;
+    const sx = Math.max(0, crop.x * iw);
+    const sy = Math.max(0, crop.y * ih);
+    const sw = Math.max(10, crop.w * iw);
+    const sh = Math.max(10, crop.h * ih);
+
+    // Match FFmpeg's `scale=924:560:force_original_aspect_ratio=increase,crop=924:560` (object-fit: cover)
+    const srcAspect = sw / sh;
+    const dstAspect = cw / ch;
+    let drawSx = sx, drawSy = sy, drawSw = sw, drawSh = sh;
+    if (srcAspect > dstAspect) {
+      drawSw = sh * dstAspect;
+      drawSx = sx + (sw - drawSw) / 2;
+    } else {
+      drawSh = sw / dstAspect;
+      drawSy = sy + (sh - drawSh) / 2;
+    }
+
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.drawImage(loadedFrameImg, drawSx, drawSy, drawSw, drawSh, 0, 0, cw, ch);
+  }
+
+  // Interactive Drag-to-Crop Handlers
+  function getNormCoords(e) {
+    const rect = cropContainerEl.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return { x, y };
+  }
+
+  function handleCropPointerDown(e) {
+    if (!cropContainerEl) return;
+    e.preventDefault();
+    isDraggingCrop = true;
+    dragStart = getNormCoords(e);
+    window.addEventListener('pointermove', handleCropPointerMove);
+    window.addEventListener('pointerup', handleCropPointerUp);
+  }
+
+  function handleCropPointerMove(e) {
+    if (!isDraggingCrop || !dragStart) return;
+    const curr = getNormCoords(e);
+    const x = Math.min(dragStart.x, curr.x);
+    const y = Math.min(dragStart.y, curr.y);
+    const w = Math.max(0.08, Math.abs(curr.x - dragStart.x));
+    const h = Math.max(0.08, Math.abs(curr.y - dragStart.y));
+    crop = {
+      x: Number(x.toFixed(4)),
+      y: Number(y.toFixed(4)),
+      w: Number(Math.min(1 - x, w).toFixed(4)),
+      h: Number(Math.min(1 - y, h).toFixed(4)),
+    };
+  }
+
+  async function handleCropPointerUp() {
+    isDraggingCrop = false;
+    dragStart = null;
+    window.removeEventListener('pointermove', handleCropPointerMove);
+    window.removeEventListener('pointerup', handleCropPointerUp);
+    await persistCrop(crop);
+  }
+
+  async function applyCropPreset(preset) {
+    if (preset === 'full') crop = { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+    else if (preset === 'meet_right_pip') crop = { x: 0.77, y: 0.34, w: 0.22, h: 0.32 };
+    else if (preset === 'meet_top_right') crop = { x: 0.75, y: 0.04, w: 0.24, h: 0.32 };
+    else if (preset === 'center_4_3') crop = { x: 0.125, y: 0.0, w: 0.75, h: 1.0 };
+    await persistCrop(crop);
+  }
+
+  async function persistCrop(nextCrop) {
+    try {
+      const saved = await saveShortCrop(episodeId, nextCrop);
+      onCropChange(saved);
+    } catch (e) {
+      console.warn('Failed to persist crop rect:', e);
+    }
+  }
 
   async function handleAutoDetect() {
     isDetecting = true;
@@ -117,7 +352,7 @@
     lastExportResult = null;
 
     runBackgroundTask({
-      title: `Export ${selectedCount} Shorts (Ep #${episodeId})`,
+      title: `Export ${selectedCount} Branded Shorts (Ep #${episodeId})`,
       type: 'render',
       action: async (updateProgress) => {
         updateProgress(`Preparing ${selectedCount} post-cut Shorts...`, 0);
@@ -130,7 +365,15 @@
           const res = await renderShorts(episodeId, {
             layout,
             burnCaptions,
+            subtitleStyle,
             loudnorm,
+            crop,
+            seriesHashtag,
+            cardTitle: cardTitle || episodeTitle,
+            orgName,
+            logoPath,
+            bgImagePath,
+            bgColor,
           });
           return {
             ...res,
@@ -150,6 +393,8 @@
       },
     });
   }
+
+  $: sampleWords = sampleCaption.split(/\s+/).slice(0, 14);
 </script>
 
 <section class="shorts-studio">
@@ -159,12 +404,16 @@
       <div class="title-col">
         <h2>Short-Form Studio <span class="badge-count">{shorts.length}</span></h2>
         <p class="sub-hint">
-          Generated from your <strong>cleaned post-cut timeline</strong> ({formatDuration(finalDurationSec)}) — all approved silences and glitches are automatically excluded.
+          Built directly off your <strong>cleaned post-cut timeline</strong> ({formatDuration(finalDurationSec)}) — zero silences, intros, or glitches included.
         </p>
       </div>
     </div>
 
     <div class="toolbar-actions">
+      <button class="btn-ghost" on:click={() => (showDesigner = !showDesigner)}>
+        {showDesigner ? '🎨 Hide Card Designer' : '🎨 Show Card Designer & Crop'}
+      </button>
+
       <select class="count-select" bind:value={targetCount} disabled={isDetecting} title="Number of Shorts to detect">
         <option value={3}>3 Shorts</option>
         <option value={5}>5 Shorts</option>
@@ -189,6 +438,166 @@
     <div class="error-banner">⚠️ {errorMsg}</div>
   {/if}
 
+  <!-- Branded Card Designer + Interactive Convener Cropper + Live 9:16 Preview -->
+  {#if showDesigner}
+    <div class="designer-panel">
+      <!-- LEFT: Convener Webcam Cropper & Branding Controls -->
+      <div class="designer-controls">
+        <div class="designer-section-head">
+          <div>
+            <h3>1. Convener Frame Cropper</h3>
+            <p class="mini-hint">Drag a box over the Convener's webcam feed once — automatically reused for every Short in this episode.</p>
+          </div>
+          <button class="btn-mini" on:click={() => grabFrame(currentTime > 0 ? currentTime : null)} disabled={isLoadingFrame}>
+            {isLoadingFrame ? 'Grabbing...' : '📷 Grab Playhead Frame'}
+          </button>
+        </div>
+
+        <!-- Interactive Drag-to-Crop Canvas -->
+        <div class="crop-presets">
+          <span class="preset-label">Presets:</span>
+          <button class="chip" on:click={() => applyCropPreset('full')}>Full Frame</button>
+          <button class="chip" on:click={() => applyCropPreset('center_4_3')}>Center 4:3</button>
+          <button class="chip" on:click={() => applyCropPreset('meet_right_pip')}>Meet Right PiP</button>
+          <button class="chip" on:click={() => applyCropPreset('meet_top_right')}>Meet Top-Right</button>
+          <span class="crop-coords font-mono">
+            {Math.round(crop.w * 100)}%×{Math.round(crop.h * 100)}% @ ({Math.round(crop.x * 100)}%, {Math.round(crop.y * 100)}%)
+          </span>
+        </div>
+
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="crop-stage"
+          bind:this={cropContainerEl}
+          on:pointerdown={handleCropPointerDown}
+          title="Click and drag to select the Convener's webcam region"
+        >
+          {#if frameDataUrl}
+            <img src={frameDataUrl} alt="Episode frame for cropping" draggable="false" class="crop-img" />
+            <div
+              class="crop-box"
+              style="left: {crop.x * 100}%; top: {crop.y * 100}%; width: {crop.w * 100}%; height: {crop.h * 100}%;"
+            >
+              <span class="crop-badge">Convener Frame</span>
+            </div>
+          {:else}
+            <div class="crop-placeholder">
+              {isLoadingFrame ? 'Extracting video frame...' : 'Click "Grab Playhead Frame" to preview & crop'}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Brand & Card Text Controls -->
+        <div class="brand-grid">
+          <label class="field">
+            <span>Series Hashtag (Top)</span>
+            <input type="text" placeholder="#MRG1010" bind:value={seriesHashtag} />
+          </label>
+          <label class="field">
+            <span>Episode Title (Bottom)</span>
+            <input type="text" placeholder="LEARNING WITHOUT COMMITMENT" bind:value={cardTitle} />
+          </label>
+          <label class="field">
+            <span>Organization Name / Fallback Logo</span>
+            <input type="text" placeholder="God-First Generation" bind:value={orgName} />
+          </label>
+          <label class="field">
+            <span>Brand Color</span>
+            <div class="color-row">
+              <input type="color" bind:value={bgColor} class="color-swatch" />
+              <input type="text" bind:value={bgColor} class="font-mono color-hex" />
+            </div>
+          </label>
+          <div class="field">
+            <span>Organization Logo (PNG / SVG)</span>
+            <div class="browse-row">
+              <button type="button" class="btn-mini" on:click={handleBrowseLogo}>🖼️ Choose Logo</button>
+              {#if logoPath}
+                <button type="button" class="btn-clear-sm" on:click={() => { logoPath = ''; logoDataUrl = ''; }}>Clear</button>
+              {/if}
+              <span class="path-trunc font-mono">{logoPath ? logoPath.split('/').pop().split('\\').pop() : 'Built-in wordmark'}</span>
+            </div>
+          </div>
+          <div class="field">
+            <span>Background Image (Optional)</span>
+            <div class="browse-row">
+              <button type="button" class="btn-mini" on:click={handleBrowseBgImage}>🖼️ Choose BG</button>
+              {#if bgImagePath}
+                <button type="button" class="btn-clear-sm" on:click={() => { bgImagePath = ''; bgImageDataUrl = ''; }}>Clear</button>
+              {/if}
+              <span class="path-trunc font-mono">{bgImagePath ? bgImagePath.split('/').pop().split('\\').pop() : 'Built-in green waves'}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- RIGHT: Live 9:16 Branded Card Preview (Exact 1:4 scale of 1080x1920) -->
+      <div class="designer-preview-col">
+        <div class="preview-header-row">
+          <h3>2. Live 9:16 Card Preview</h3>
+          <span class="mini-tag font-mono">1080×1920</span>
+        </div>
+
+        <div
+          class="card-preview-916"
+          style="background-color: {bgColor}; {bgImageDataUrl ? `background-image: url('${bgImageDataUrl}'); background-size: cover; background-position: center;` : ''}"
+        >
+          {#if !bgImageDataUrl}
+            <!-- Built-in organic green wave overlay -->
+            <svg class="preview-waves" viewBox="0 0 1080 1920" preserveAspectRatio="none">
+              <g fill="none" stroke="rgba(0,0,0,0.22)" stroke-width="76" stroke-linecap="round">
+                <path d="M -80 90 C 120 -40, 260 220, 460 110 S 780 -30, 1140 160"/>
+                <path d="M -100 320 C 160 190, 310 430, 560 310 S 880 180, 1160 360"/>
+                <path d="M -100 1560 C 140 1440, 300 1720, 560 1590 S 880 1460, 1160 1650"/>
+                <path d="M -80 1810 C 160 1690, 360 1940, 640 1800 S 920 1680, 1160 1860"/>
+              </g>
+            </svg>
+          {/if}
+
+          <!-- Top Org Logo -->
+          <div class="pv-logo-zone">
+            {#if logoDataUrl}
+              <img src={logoDataUrl} alt="Org Logo" class="pv-logo-img" />
+            {:else}
+              <div class="pv-logo-fallback">
+                <span class="pv-emblem">🌳</span>
+                <span class="pv-org-text">{orgName}</span>
+              </div>
+            {/if}
+          </div>
+
+          <!-- Top Episode Tag -->
+          <div class="pv-ep-tag">{displayTag}</div>
+
+          <!-- Center White Polaroid Card -->
+          <div class="pv-white-card">
+            <div class="pv-video-slot">
+              <canvas bind:this={previewCanvasEl} width="231" height="140" class="pv-video-canvas"></canvas>
+            </div>
+            <div class="pv-subtitle-slot">
+              {#if burnCaptions}
+                <p class="pv-sub-text">
+                  {#if subtitleStyle === 'highlight'}
+                    {#each sampleWords as w, wi}
+                      <span style={wi === 3 ? `color: ${bgColor};` : ''}>{w} </span>
+                    {/each}
+                  {:else}
+                    {sampleCaption}
+                  {/if}
+                </p>
+              {:else}
+                <span class="pv-sub-off">(Captions Off)</span>
+              {/if}
+            </div>
+          </div>
+
+          <!-- Bottom Episode Title -->
+          <div class="pv-ep-title">{displayCardTitle}</div>
+        </div>
+      </div>
+    </div>
+  {/if}
+
   {#if showAddForm}
     <div class="custom-short-form">
       <input type="text" placeholder="Clip Title (e.g. Key Advice on Red Flags)" bind:value={newTitle} class="input-title" />
@@ -209,12 +618,21 @@
     <div class="export-bar">
       <div class="export-options">
         <label class="opt-group">
-          <span>Aspect Layout</span>
+          <span>Layout</span>
           <select bind:value={layout} disabled={isRendering}>
-            <option value="vertical_blur">9:16 Vertical — Blurred Fit (Best for Slides / Webinars)</option>
-            <option value="vertical_crop">9:16 Vertical — Full Portrait Center Crop</option>
-            <option value="square">1:1 Square (LinkedIn / Instagram Feed)</option>
-            <option value="landscape">16:9 Landscape (YouTube Highlights)</option>
+            <option value="branded_card">Branded Short Card (GFG Style 9:16)</option>
+            <option value="vertical_blur">9:16 Vertical — Blurred Fit</option>
+            <option value="vertical_crop">9:16 Vertical — Full Portrait Crop</option>
+            <option value="square">1:1 Square</option>
+            <option value="landscape">16:9 Landscape</option>
+          </select>
+        </label>
+
+        <label class="opt-group">
+          <span>Subtitle Style</span>
+          <select bind:value={subtitleStyle} disabled={isRendering || !burnCaptions}>
+            <option value="static">Clean Static Black Lines</option>
+            <option value="highlight">Active-Word Highlight (Brand Green)</option>
           </select>
         </label>
 
@@ -225,7 +643,7 @@
 
         <label class="check-pill">
           <input type="checkbox" bind:checked={loudnorm} disabled={isRendering} />
-          <span>-14 LUFS Leveling</span>
+          <span>-14 LUFS</span>
         </label>
       </div>
 
@@ -255,7 +673,7 @@
     <div class="empty-shorts">
       <div class="empty-icon">📱</div>
       <h3>No Short-Form Clips Yet</h3>
-      <p>Finish toggling your editorial cuts above, then click <strong>✨ Auto-Detect Shorts</strong> to let Gemini pull the strongest 30–75s clips from your cleaned episode.</p>
+      <p>Adjust your Convener crop box above, then click <strong>✨ Auto-Detect Shorts</strong> to pull the top 30–75s clips from your cleaned episode.</p>
     </div>
   {:else}
     <div class="shorts-grid">
@@ -353,6 +771,360 @@
     align-items: center;
     gap: 0.6rem;
     flex-wrap: wrap;
+  }
+
+  /* Branded Card Designer */
+  .designer-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 290px;
+    gap: 1.25rem;
+    padding: 1.15rem;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+  }
+
+  @media (max-width: 960px) {
+    .designer-panel {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .designer-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .designer-section-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.75rem;
+  }
+
+  .designer-section-head h3,
+  .preview-header-row h3 {
+    margin: 0;
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .mini-hint {
+    margin: 0.2rem 0 0 0;
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+  }
+
+  .crop-presets {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .preset-label {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+  }
+
+  .chip {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    padding: 0.22rem 0.55rem;
+    border-radius: var(--radius-sm);
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+
+  .chip:hover {
+    background: rgba(99, 102, 241, 0.18);
+    border-color: var(--accent-primary);
+    color: var(--text-primary);
+  }
+
+  .crop-coords {
+    margin-left: auto;
+    font-size: 0.7rem;
+    color: var(--accent-cyan);
+  }
+
+  .crop-stage {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #0a0e17;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    cursor: crosshair;
+    user-select: none;
+  }
+
+  .crop-img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    pointer-events: none;
+  }
+
+  .crop-box {
+    position: absolute;
+    border: 2px solid #22c55e;
+    background: rgba(34, 197, 94, 0.15);
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+  }
+
+  .crop-badge {
+    position: absolute;
+    top: -1px;
+    left: -1px;
+    background: #16a34a;
+    color: #fff;
+    font-size: 0.62rem;
+    font-weight: 700;
+    padding: 0.1rem 0.35rem;
+  }
+
+  .crop-placeholder {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    font-size: 0.82rem;
+  }
+
+  .brand-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.7rem;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+  }
+
+  .color-row,
+  .browse-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .color-swatch {
+    width: 34px;
+    height: 32px;
+    padding: 1px;
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  .color-hex {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .path-trunc {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .btn-mini {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    border-radius: var(--radius-sm);
+    padding: 0.32rem 0.6rem;
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .btn-mini:hover {
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .btn-clear-sm {
+    background: transparent;
+    border: none;
+    color: #fda4af;
+    font-size: 0.7rem;
+    cursor: pointer;
+  }
+
+  /* Live 9:16 Card Preview (270x480 = 1:4 scale of 1080x1920) */
+  .designer-preview-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.55rem;
+  }
+
+  .preview-header-row {
+    width: 270px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .mini-tag {
+    font-size: 0.68rem;
+    color: var(--text-muted);
+  }
+
+  .card-preview-916 {
+    position: relative;
+    width: 270px;
+    height: 480px;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    flex-shrink: 0;
+  }
+
+  .preview-waves {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  .pv-logo-zone {
+    position: absolute;
+    top: 34px;
+    left: 35px;
+    width: 200px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 2;
+  }
+
+  .pv-logo-img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+  }
+
+  .pv-logo-fallback {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: #fff;
+    font-weight: 800;
+    font-size: 0.72rem;
+    line-height: 1.1;
+  }
+
+  .pv-emblem {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.8rem;
+  }
+
+  .pv-ep-tag {
+    position: absolute;
+    top: 96px;
+    left: 12px;
+    right: 12px;
+    text-align: center;
+    color: #eaf4ea;
+    font-size: 0.8rem;
+    font-weight: 700;
+    font-style: italic;
+    letter-spacing: 0.04em;
+    z-index: 2;
+  }
+
+  .pv-white-card {
+    position: absolute;
+    left: 14px;
+    top: 129px;
+    width: 242px;
+    height: 261px;
+    background: #f4f4f0;
+    border-radius: 2px;
+    display: flex;
+    flex-direction: column;
+    z-index: 2;
+    overflow: hidden;
+  }
+
+  .pv-video-slot {
+    margin: 5.5px 5.5px 0 5.5px;
+    width: 231px;
+    height: 140px;
+    background: #14181f;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .pv-video-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .pv-subtitle-slot {
+    flex: 1;
+    border-top: 1px solid #e5e5df;
+    padding: 8px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+  }
+
+  .pv-sub-text {
+    margin: 0;
+    color: #111111;
+    font-size: 0.68rem;
+    font-weight: 700;
+    line-height: 1.32;
+  }
+
+  .pv-sub-off {
+    color: #94a3b8;
+    font-size: 0.65rem;
+  }
+
+  .pv-ep-title {
+    position: absolute;
+    top: 414px;
+    left: 12px;
+    right: 12px;
+    text-align: center;
+    color: #eaf4ea;
+    font-size: 0.72rem;
+    font-weight: 700;
+    font-style: italic;
+    letter-spacing: 0.04em;
+    line-height: 1.25;
+    z-index: 2;
   }
 
   select,
@@ -455,13 +1227,13 @@
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 1rem;
+    gap: 0.9rem;
   }
 
   .opt-group {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.45rem;
     font-size: 0.78rem;
     color: var(--text-secondary);
   }
@@ -508,7 +1280,7 @@
 
   .empty-shorts {
     text-align: center;
-    padding: 2.5rem 1.5rem;
+    padding: 2.2rem 1.5rem;
     background: var(--bg-surface);
     border: 1px dashed var(--border-subtle);
     border-radius: var(--radius-md);

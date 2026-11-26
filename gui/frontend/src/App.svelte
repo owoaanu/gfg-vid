@@ -376,9 +376,18 @@
       {#if activeTab === 'shorts'}
         <ShortsPanel
           episodeId={currentEpisodeId}
+          episodeTitle={sessionData?.state?.title || ''}
+          {currentTime}
           shorts={shortsList}
+          savedCrop={sessionData?.state?.short_crop || null}
           finalDurationSec={metrics.final_duration_sec}
           onShortsChange={handleShortsChange}
+          onCropChange={(c) => {
+            if (sessionData && sessionData.state) {
+              sessionData.state.short_crop = c;
+              sessionData = { ...sessionData };
+            }
+          }}
           onPreviewShort={handlePreviewShort}
         />
       {:else}

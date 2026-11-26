@@ -11,6 +11,7 @@ use tempfile::tempdir;
 use tokio::process::Command;
 
 use crate::media::{apply_no_window, probe_media, resolve_ffmpeg_bin};
+use crate::models::TimedWord;
 use crate::timeline::format_vtt;
 use crate::vtt::NormalizedCue;
 
@@ -31,11 +32,37 @@ pub struct GroqSegment {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct GroqWord {
+    pub word: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct GroqVerboseResponse {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
     pub segments: Vec<GroqSegment>,
+    #[serde(default)]
+    pub words: Vec<GroqWord>,
+}
+
+/// Returns the companion `.words.json` path for a given `.vtt` file.
+pub fn words_sidecar_path(vtt_path: &Path) -> PathBuf {
+    vtt_path.with_extension("words.json")
+}
+
+/// Loads cached word-level timestamps alongside a `.vtt` file if present.
+pub fn load_word_timings_for_vtt<P: AsRef<Path>>(vtt_path: P) -> Option<Vec<TimedWord>> {
+    let sidecar = words_sidecar_path(vtt_path.as_ref());
+    let raw = fs::read_to_string(sidecar).ok()?;
+    let words: Vec<TimedWord> = serde_json::from_str(&raw).ok()?;
+    if words.is_empty() {
+        None
+    } else {
+        Some(words)
+    }
 }
 
 pub struct GroqTranscriber {
@@ -163,6 +190,7 @@ impl GroqTranscriber {
         let mp3_size = fs::metadata(&mp3_path)?.len();
         let client = build_groq_http_client()?;
         let mut all_cues: Vec<NormalizedCue> = Vec::new();
+        let mut all_words: Vec<TimedWord> = Vec::new();
 
         if mp3_size <= MAX_DIRECT_UPLOAD_BYTES {
             let mb = mp3_size as f64 / (1024.0 * 1024.0);
@@ -174,6 +202,7 @@ impl GroqTranscriber {
                 .transcribe_chunk_with_fallback(&client, &mp3_path, language, &mut on_stage)
                 .await?;
             append_segments_as_cues(&mut all_cues, &resp.segments, 0.0);
+            append_words_with_offset(&mut all_words, &resp.words, 0.0);
         } else {
             on_stage("Splitting audio into fast ~2.7 MB chunks for reliable upload...");
             let chunk_pattern = tmp.path().join("chunk_%03d.mp3");
@@ -234,6 +263,7 @@ impl GroqTranscriber {
                     .transcribe_chunk_with_fallback(&client, chunk_path, language, &mut on_stage)
                     .await?;
                 append_segments_as_cues(&mut all_cues, &resp.segments, offset_sec);
+                append_words_with_offset(&mut all_words, &resp.words, offset_sec);
 
                 let chunk_dur = probe_media(chunk_path)
                     .await
@@ -251,7 +281,13 @@ impl GroqTranscriber {
 
         let vtt_content = format_vtt(&all_cues);
         fs::write(&cache_file, vtt_content)?;
-        on_stage("Transcript cached as WebVTT.");
+        if !all_words.is_empty() {
+            let sidecar = words_sidecar_path(&cache_file);
+            if let Ok(json) = serde_json::to_string(&all_words) {
+                let _ = fs::write(sidecar, json);
+            }
+        }
+        on_stage("Transcript cached as WebVTT (with word-level timings).");
         Ok(cache_file)
     }
 
@@ -349,7 +385,8 @@ impl GroqTranscriber {
             .text("model", model.to_string())
             .text("temperature", "0")
             .text("response_format", "verbose_json")
-            .text("timestamp_granularities[]", "segment");
+            .text("timestamp_granularities[]", "segment")
+            .text("timestamp_granularities[]", "word");
 
         if let Some(lang) = language {
             if !lang.trim().is_empty() {
@@ -442,6 +479,23 @@ pub fn append_segments_as_cues(
             duration_sec: dur,
             speaker: String::new(),
             text: text.to_string(),
+        });
+    }
+}
+
+/// Converts Groq word-level timestamps into TimedWords with an optional chunk time offset.
+pub fn append_words_with_offset(out: &mut Vec<TimedWord>, words: &[GroqWord], offset_sec: f64) {
+    for w in words {
+        let txt = w.word.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        let start = ((w.start + offset_sec).max(0.0) * 1000.0).round() / 1000.0;
+        let end = ((w.end + offset_sec).max(start + 0.02) * 1000.0).round() / 1000.0;
+        out.push(TimedWord {
+            word: txt.to_string(),
+            start_sec: start,
+            end_sec: end,
         });
     }
 }

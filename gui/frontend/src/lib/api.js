@@ -208,13 +208,39 @@ export async function mapEditedToSource(episodeId, editedSec) {
   });
 }
 
+export async function extractPreviewFrame(episodeId, timestampSec = null) {
+  return invokeTauri('extract_preview_frame', {
+    episodeId: Number(episodeId),
+    timestampSec: timestampSec !== null && timestampSec !== undefined ? Number(timestampSec) : null,
+  });
+}
+
+export async function saveShortCrop(episodeId, crop) {
+  return invokeTauri('save_short_crop', {
+    episodeId: Number(episodeId),
+    crop: crop || null,
+  });
+}
+
+export async function readImageDataUrl(path) {
+  return invokeTauri('read_image_data_url', { path: String(path) });
+}
+
 export async function renderShorts(episodeId, options = {}) {
-  await logToTerminal('INFO', `Batch rendering selected Shorts for episode #${episodeId}`, 'SHORTS');
+  await logToTerminal('INFO', `Batch rendering selected Shorts for episode #${episodeId} (layout: ${options.layout || 'branded_card'})`, 'SHORTS');
   return invokeTauri('render_shorts', {
     episodeId: Number(episodeId),
-    layout: options.layout || 'vertical_blur',
+    layout: options.layout || 'branded_card',
     burnCaptions: options.burnCaptions !== undefined ? Boolean(options.burnCaptions) : true,
+    subtitleStyle: options.subtitleStyle || 'static',
     loudnorm: options.loudnorm !== undefined ? Boolean(options.loudnorm) : true,
+    crop: options.crop || null,
+    seriesHashtag: options.seriesHashtag || null,
+    cardTitle: options.cardTitle || null,
+    orgName: options.orgName || null,
+    logoPath: options.logoPath || null,
+    bgImagePath: options.bgImagePath || null,
+    bgColor: options.bgColor || null,
   });
 }
 

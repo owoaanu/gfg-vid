@@ -21,7 +21,12 @@
     gemini_api_key: '',
     gemini_model: 'gemini-flash-latest',
     groq_api_key: '',
-    branding_template_svg: 'templates/lower_third_template.svg'
+    branding_template_svg: 'templates/lower_third_template.svg',
+    series_hashtag: '#MRG1010',
+    org_logo_path: '',
+    short_bg_image_path: '',
+    short_bg_color: '#12601F',
+    short_subtitle_style: 'static'
   };
 
   let showApiKey = false;
@@ -72,6 +77,28 @@
       }
     } catch (err) {
       errorMsg = `Failed to pick file: ${err.message || err}`;
+    }
+  }
+
+  async function handleBrowseOrgLogo() {
+    try {
+      const file = await pickFile('Select Organization Logo (PNG or SVG)', ['png', 'svg', 'jpg', 'jpeg', 'webp']);
+      if (file) {
+        settings.org_logo_path = file;
+      }
+    } catch (err) {
+      errorMsg = `Failed to pick logo: ${err.message || err}`;
+    }
+  }
+
+  async function handleBrowseShortBg() {
+    try {
+      const file = await pickFile('Select Custom 9:16 Background Image (Optional)', ['png', 'jpg', 'jpeg', 'webp', 'svg']);
+      if (file) {
+        settings.short_bg_image_path = file;
+      }
+    } catch (err) {
+      errorMsg = `Failed to pick background: ${err.message || err}`;
     }
   }
 
@@ -213,6 +240,74 @@
                 📂 Browse...
               </button>
             </div>
+          </div>
+
+          <div class="form-group">
+            <label for="setSeriesHashtag">Shorts Series Hashtag</label>
+            <input
+              id="setSeriesHashtag"
+              type="text"
+              placeholder="#MRG1010"
+              bind:value={settings.series_hashtag}
+            />
+            <span class="field-hint">Displayed at top of Branded Short Cards (e.g. #MRG1010 - EPISODE 4).</span>
+          </div>
+
+          <div class="form-group">
+            <label for="setShortBgColor">Shorts Brand Primary Color</label>
+            <div class="input-with-button">
+              <input
+                id="setShortBgColor"
+                type="text"
+                placeholder="#12601F"
+                bind:value={settings.short_bg_color}
+                class="font-mono"
+              />
+              <input
+                type="color"
+                bind:value={settings.short_bg_color}
+                style="width: 44px; height: 38px; padding: 2px; cursor: pointer;"
+                title="Pick brand color"
+              />
+            </div>
+          </div>
+
+          <div class="form-group full-width">
+            <label for="setOrgLogo">Organization Logo (PNG / SVG for Branded Shorts)</label>
+            <div class="input-with-button">
+              <input
+                id="setOrgLogo"
+                type="text"
+                placeholder="Optional — leave blank to use crisp org wordmark"
+                bind:value={settings.org_logo_path}
+              />
+              <button type="button" class="btn-input-addon" on:click={handleBrowseOrgLogo}>
+                🖼️ Browse...
+              </button>
+            </div>
+          </div>
+
+          <div class="form-group full-width">
+            <label for="setShortBgImg">Custom 9:16 Short Background Image (Optional)</label>
+            <div class="input-with-button">
+              <input
+                id="setShortBgImg"
+                type="text"
+                placeholder="Optional — leave blank for built-in forest-green wave pattern"
+                bind:value={settings.short_bg_image_path}
+              />
+              <button type="button" class="btn-input-addon" on:click={handleBrowseShortBg}>
+                🖼️ Browse...
+              </button>
+            </div>
+          </div>
+
+          <div class="form-group full-width">
+            <label for="setShortSubStyle">Default Shorts Subtitle Style</label>
+            <select id="setShortSubStyle" bind:value={settings.short_subtitle_style}>
+              <option value="static">Clean Static Black Lines (Centered in White Box)</option>
+              <option value="highlight">Active-Word Highlight in Brand Green (Karaoke)</option>
+            </select>
           </div>
         </div>
       </div>

@@ -574,6 +574,7 @@ async fn cmd_analyze(
         chapters: analysis.chapters,
         speakers: analysis.speakers,
         shorts: Vec::new(),
+        short_crop: None,
         summary: analysis.summary,
         is_finalized: false,
         updated_at: String::new(),

@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -430,6 +431,78 @@ pub async fn extract_waveform_peaks_with_bin<P: AsRef<Path>>(
     }
 
     Ok(data)
+}
+
+/// Extracts a single JPEG preview frame from a video at `timestamp_sec` and returns it
+/// as a `data:image/jpeg;base64,...` data URI for interactive cropping and live card previews.
+pub async fn extract_preview_frame_data_url<P: AsRef<Path>>(
+    media_path: P,
+    timestamp_sec: f64,
+) -> Result<String> {
+    let path = media_path.as_ref();
+    if !path.exists() {
+        return Err(anyhow!("Media file not found: {:?}", path));
+    }
+
+    let ts = timestamp_sec.max(0.0);
+    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    apply_no_window(&mut cmd);
+    let output = cmd
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            &format!("{:.3}", ts),
+            "-i",
+            path.to_str().unwrap_or_default(),
+            "-vframes",
+            "1",
+            "-vf",
+            "scale=960:-2",
+            "-q:v",
+            "3",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| anyhow!("Failed to run FFmpeg frame extraction: {}", e))?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!("FFmpeg frame extraction failed: {}", stderr));
+    }
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&output.stdout);
+    Ok(format!("data:image/jpeg;base64,{}", b64))
+}
+
+/// Reads an image file (PNG, JPG, WebP, SVG) from disk as a `data:<mime>;base64,...` URI.
+pub fn read_image_file_as_data_url<P: AsRef<Path>>(path: P) -> Result<String> {
+    let p = path.as_ref();
+    if !p.exists() {
+        return Err(anyhow!("Image file not found: {:?}", p));
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    };
+    let bytes = fs::read(p)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:{};base64,{}", mime, b64))
 }
 
 #[cfg(test)]

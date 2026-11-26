@@ -1,8 +1,62 @@
 use anyhow::{anyhow, Result};
 use resvg::tiny_skia;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use usvg::{fontdb, Options, Tree};
+
+use crate::media::read_image_file_as_data_url;
+
+// Cached system font database — avoids ~10s font reload on every PNG render!
+static FONT_DB: LazyLock<fontdb::Database> = LazyLock::new(|| {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    db
+});
+
+// Canonical 9:16 Branded Short Card geometry (1080 x 1920)
+pub const CARD_WIDTH: u32 = 1080;
+pub const CARD_HEIGHT: u32 = 1920;
+pub const CARD_OUTER_X: u32 = 56;
+pub const CARD_OUTER_Y: u32 = 515;
+pub const CARD_OUTER_W: u32 = 968;
+pub const CARD_OUTER_H: u32 = 1045;
+pub const VIDEO_SLOT_X: u32 = 78;
+pub const VIDEO_SLOT_Y: u32 = 537;
+pub const VIDEO_SLOT_W: u32 = 924;
+pub const VIDEO_SLOT_H: u32 = 560;
+pub const SUB_BOX_TOP: u32 = 1097;
+pub const SUB_BOX_BOTTOM: u32 = 1560;
+pub const SUB_CENTER_X: u32 = 540;
+pub const SUB_CENTER_Y: u32 = 1328;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrandedCardConfig {
+    pub org_name: String,
+    pub logo_path: Option<String>,
+    pub bg_image_path: Option<String>,
+    pub bg_color: String,
+    pub bg_wave_color: String,
+    pub tag_text: String,
+    pub episode_title: String,
+    pub accent_color: String,
+}
+
+impl Default for BrandedCardConfig {
+    fn default() -> Self {
+        Self {
+            org_name: "God-First Generation".to_string(),
+            logo_path: None,
+            bg_image_path: None,
+            bg_color: "#12601F".to_string(),
+            bg_wave_color: "#0C4816".to_string(),
+            tag_text: "#MRG1010 - EPISODE 1".to_string(),
+            episode_title: "EPISODE TITLE".to_string(),
+            accent_color: "#12601F".to_string(),
+        }
+    }
+}
 
 pub const DEFAULT_SVG_TEMPLATE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
   <defs>
@@ -30,17 +84,17 @@ pub const DEFAULT_SVG_TEMPLATE: &str = r##"<svg xmlns="http://www.w3.org/2000/sv
 
     <!-- Series Pill Tag -->
     <rect x="36" y="16" width="160" height="24" rx="6" fill="#24283B"/>
-    <text x="46" y="32" font-family="Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#38BDF8" letter-spacing="1.5">
+    <text x="46" y="32" font-family="DejaVu Sans, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#38BDF8" letter-spacing="1.5">
       {{SERIES_NAME}}
     </text>
 
     <!-- Speaker Name -->
-    <text x="36" y="74" font-family="Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="30" font-weight="800" fill="#FFFFFF" letter-spacing="0.5">
+    <text x="36" y="74" font-family="DejaVu Sans, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="30" font-weight="800" fill="#FFFFFF" letter-spacing="0.5">
       {{SPEAKER_NAME}}
     </text>
 
     <!-- Speaker Title / Role -->
-    <text x="36" y="102" font-family="Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#94A3B8">
+    <text x="36" y="102" font-family="DejaVu Sans, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#94A3B8">
       {{SPEAKER_TITLE}}
     </text>
 
@@ -97,35 +151,264 @@ impl AssetGenerator {
             .replace("{{SERIES_NAME}}", &html_escape(&series_name.to_uppercase()))
             .replace("{{EPISODE_TITLE}}", &html_escape(episode_title));
 
-        let out_path = output_png_path.as_ref().to_path_buf();
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        // Initialize font database
-        let mut fontdb = fontdb::Database::new();
-        fontdb.load_system_fonts();
-
-        let opt = Options::default();
-
-        let rtree = Tree::from_str(&populated_svg, &opt, &fontdb)
-            .map_err(|e| anyhow!("SVG parse error: {}", e))?;
-
-        let width = 1920;
-        let height = 1080;
-        let mut pixmap = tiny_skia::Pixmap::new(width, height)
-            .ok_or_else(|| anyhow!("Failed to allocate Pixmap 1920x1080"))?;
-
-        let tree_size = rtree.size();
-        let sx = width as f32 / tree_size.width();
-        let sy = height as f32 / tree_size.height();
-        let transform = tiny_skia::Transform::from_scale(sx, sy);
-
-        resvg::render(&rtree, transform, &mut pixmap.as_mut());
-
-        pixmap.save_png(&out_path)?;
-        Ok(out_path)
+        render_svg_to_png(&populated_svg, 1920, 1080, output_png_path)
     }
+}
+
+/// Renders an SVG string to a PNG file using cached system fonts.
+pub fn render_svg_to_png<P: AsRef<Path>>(
+    svg_content: &str,
+    width: u32,
+    height: u32,
+    output_png_path: P,
+) -> Result<PathBuf> {
+    let out_path = output_png_path.as_ref().to_path_buf();
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let opt = Options::default();
+    let rtree = Tree::from_str(svg_content, &opt, &FONT_DB)
+        .map_err(|e| anyhow!("SVG parse error: {}", e))?;
+
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| anyhow!("Failed to allocate Pixmap {}x{}", width, height))?;
+
+    let tree_size = rtree.size();
+    let sx = width as f32 / tree_size.width();
+    let sy = height as f32 / tree_size.height();
+    let transform = tiny_skia::Transform::from_scale(sx, sy);
+
+    resvg::render(&rtree, transform, &mut pixmap.as_mut());
+
+    pixmap.save_png(&out_path)?;
+    Ok(out_path)
+}
+
+/// Splits a long title into 1 or 2 balanced uppercase lines so it stays inside 1080px cleanly.
+fn wrap_title_lines(title: &str, max_chars: usize) -> Vec<String> {
+    let upper = title.trim().to_uppercase();
+    if upper.chars().count() <= max_chars {
+        return vec![upper];
+    }
+    let words: Vec<&str> = upper.split_whitespace().collect();
+    if words.len() <= 1 {
+        return vec![upper];
+    }
+    let total_len: usize = upper.chars().count();
+    let target = total_len / 2;
+    let mut line1 = String::new();
+    let mut split_idx = 0;
+    for (i, w) in words.iter().enumerate() {
+        if !line1.is_empty() && (line1.len() + 1 + w.len()) > target + 4 && i > 0 {
+            split_idx = i;
+            break;
+        }
+        if !line1.is_empty() {
+            line1.push(' ');
+        }
+        line1.push_str(w);
+        split_idx = i + 1;
+    }
+    let line2 = words[split_idx..].join(" ");
+    if line2.is_empty() {
+        vec![line1]
+    } else {
+        vec![line1, line2]
+    }
+}
+
+/// Generates the 1080x1920 Branded Short Card SVG matching the GFG vertical card layout:
+/// - Forest-green organic wave background (or custom uploaded background image)
+/// - Organization logo (PNG/JPG/SVG) or fallback wordmark centered at top
+/// - Bold italic episode tag (`#MRG1010 - EPISODE 4`) above the card
+/// - Crisp white Polaroid card (thin border for video on top + generous white subtitle area below)
+/// - Bold italic uppercase Episode Title centered below the card
+pub fn build_branded_short_card_svg(config: &BrandedCardConfig) -> String {
+    let bg_color = if config.bg_color.trim().is_empty() {
+        "#12601F"
+    } else {
+        config.bg_color.trim()
+    };
+    let wave_color = if config.bg_wave_color.trim().is_empty() {
+        "#0C4816"
+    } else {
+        config.bg_wave_color.trim()
+    };
+
+    // Background layer: custom image if valid path provided, else GFG organic wave vector pattern
+    let bg_layer = if let Some(ref bg_p) = config.bg_image_path {
+        if !bg_p.trim().is_empty() && Path::new(bg_p).exists() {
+            if let Ok(data_uri) = read_image_file_as_data_url(bg_p) {
+                format!(
+                    r#"<rect width="1080" height="1920" fill="{bg}"/>
+  <image href="{uri}" x="0" y="0" width="1080" height="1920" preserveAspectRatio="xMidYMid slice"/>"#,
+                    bg = html_escape(bg_color),
+                    uri = data_uri
+                )
+            } else {
+                default_organic_wave_bg(bg_color, wave_color)
+            }
+        } else {
+            default_organic_wave_bg(bg_color, wave_color)
+        }
+    } else {
+        default_organic_wave_bg(bg_color, wave_color)
+    };
+
+    // Top logo layer: custom PNG/JPG/SVG file if provided, else clean white circular emblem + stacked org wordmark
+    let logo_layer = if let Some(ref logo_p) = config.logo_path {
+        if !logo_p.trim().is_empty() && Path::new(logo_p).exists() {
+            if let Ok(data_uri) = read_image_file_as_data_url(logo_p) {
+                format!(
+                    r#"<image href="{uri}" x="140" y="135" width="800" height="175" preserveAspectRatio="xMidYMid meet"/>"#,
+                    uri = data_uri
+                )
+            } else {
+                default_org_wordmark(&config.org_name)
+            }
+        } else {
+            default_org_wordmark(&config.org_name)
+        }
+    } else {
+        default_org_wordmark(&config.org_name)
+    };
+
+    // Episode tag (`#MRG1010 - EPISODE 4`)
+    let tag_upper = config.tag_text.trim().to_uppercase();
+    let tag_font_size = if tag_upper.chars().count() > 26 { 46 } else { 54 };
+
+    // Bottom Episode Title (auto-wrapped to 1 or 2 crisp lines)
+    let title_lines = wrap_title_lines(&config.episode_title, 28);
+    let title_font_size = if title_lines.len() == 1 {
+        if title_lines[0].chars().count() > 24 {
+            42
+        } else {
+            48
+        }
+    } else {
+        40
+    };
+    let title_svg = if title_lines.len() == 1 {
+        format!(
+            r##"<text x="540" y="1700" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#EAF4EA" letter-spacing="1.8">{t}</text>"##,
+            fs = title_font_size,
+            t = html_escape(&title_lines[0])
+        )
+    } else {
+        format!(
+            r##"<text x="540" y="1675" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#EAF4EA" letter-spacing="1.6">{t1}</text>
+  <text x="540" y="1730" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#EAF4EA" letter-spacing="1.6">{t2}</text>"##,
+            fs = title_font_size,
+            t1 = html_escape(&title_lines[0]),
+            t2 = html_escape(&title_lines[1]),
+        )
+    };
+
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <!-- 1. Branded Background -->
+  {bg_layer}
+
+  <!-- 2. Top Organization Logo -->
+  {logo_layer}
+
+  <!-- 3. Top Episode Number Tag -->
+  <text x="540" y="438" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{tag_fs}" font-weight="700" font-style="italic" fill="#EAF4EA" letter-spacing="2.0">{tag}</text>
+
+  <!-- 4. Center White Polaroid Card (Video Border + Subtitle Box) -->
+  <rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="4" fill="#F4F4F0"/>
+  <!-- Video placeholder dark matte inside thin white border -->
+  <rect x="{vx}" y="{vy}" width="{vw}" height="{vh}" fill="#14181F"/>
+  <!-- Subtle divider line between video frame padding and subtitle block -->
+  <line x1="{cx}" y1="{sub_top}" x2="{cx_end}" y2="{sub_top}" stroke="#E5E5DF" stroke-width="2"/>
+
+  <!-- 5. Bottom Episode Title -->
+  {title_svg}
+</svg>
+"##,
+        w = CARD_WIDTH,
+        h = CARD_HEIGHT,
+        bg_layer = bg_layer,
+        logo_layer = logo_layer,
+        tag_fs = tag_font_size,
+        tag = html_escape(&tag_upper),
+        cx = CARD_OUTER_X,
+        cy = CARD_OUTER_Y,
+        cw = CARD_OUTER_W,
+        ch = CARD_OUTER_H,
+        vx = VIDEO_SLOT_X,
+        vy = VIDEO_SLOT_Y,
+        vw = VIDEO_SLOT_W,
+        vh = VIDEO_SLOT_H,
+        sub_top = SUB_BOX_TOP,
+        cx_end = CARD_OUTER_X + CARD_OUTER_W,
+        title_svg = title_svg,
+    )
+}
+
+fn default_organic_wave_bg(bg_color: &str, wave_color: &str) -> String {
+    format!(
+        r#"<rect width="1080" height="1920" fill="{bg}"/>
+  <g fill="none" stroke="{wave}" stroke-width="76" stroke-linecap="round" opacity="0.65">
+    <path d="M -80 90 C 120 -40, 260 220, 460 110 S 780 -30, 1140 160"/>
+    <path d="M -100 320 C 160 190, 310 430, 560 310 S 880 180, 1160 360"/>
+    <path d="M -60 560 C 180 440, 360 680, 620 520 S 940 420, 1180 610"/>
+    <path d="M -100 1560 C 140 1440, 300 1720, 560 1590 S 880 1460, 1160 1650"/>
+    <path d="M -80 1810 C 160 1690, 360 1940, 640 1800 S 920 1680, 1160 1860"/>
+  </g>
+  <g fill="{wave}" opacity="0.45">
+    <circle cx="130" cy="190" r="105"/>
+    <circle cx="960" cy="270" r="130"/>
+    <circle cx="920" cy="1720" r="145"/>
+    <circle cx="170" cy="1760" r="120"/>
+  </g>"#,
+        bg = html_escape(bg_color),
+        wave = html_escape(wave_color),
+    )
+}
+
+fn default_org_wordmark(org_name: &str) -> String {
+    let trimmed = if org_name.trim().is_empty() {
+        "God-First Generation"
+    } else {
+        org_name.trim()
+    };
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let (line1, line2) = if parts.len() >= 2 {
+        let mid = parts.len() / 2;
+        (parts[..mid].join(" "), parts[mid..].join(" "))
+    } else {
+        (trimmed.to_string(), String::new())
+    };
+
+    if line2.is_empty() {
+        format!(
+            r##"<text x="540" y="235" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="62" font-weight="800" fill="#FFFFFF">{l1}</text>"##,
+            l1 = html_escape(&line1)
+        )
+    } else {
+        format!(
+            r##"<g transform="translate(265, 160)">
+    <circle cx="58" cy="58" r="56" fill="#FFFFFF"/>
+    <circle cx="58" cy="58" r="46" fill="none" stroke="#12601F" stroke-width="5"/>
+    <path d="M58 96 L58 40 M58 64 L36 46 M58 56 L80 40 M58 44 L44 30 M58 44 L72 30" stroke="#12601F" stroke-width="6" stroke-linecap="round"/>
+    <text x="142" y="54" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="56" font-weight="800" fill="#FFFFFF">{l1}</text>
+    <text x="142" y="108" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="56" font-weight="800" fill="#FFFFFF">{l2}</text>
+  </g>"##,
+            l1 = html_escape(&line1),
+            l2 = html_escape(&line2),
+        )
+    }
+}
+
+/// Renders the 1080x1920 Branded Short Card background PNG to disk via pure-Rust `resvg`.
+pub fn render_branded_short_card_png<P: AsRef<Path>>(
+    config: &BrandedCardConfig,
+    output_png_path: P,
+) -> Result<PathBuf> {
+    let svg = build_branded_short_card_svg(config);
+    render_svg_to_png(&svg, CARD_WIDTH, CARD_HEIGHT, output_png_path)
 }
 
 fn html_escape(s: &str) -> String {
@@ -158,6 +441,23 @@ mod tests {
             .unwrap();
 
         assert!(rendered.exists());
-        assert!(rendered.metadata().unwrap().len() > 100);
+        assert!(fs::metadata(&rendered).unwrap().len() > 1000);
+    }
+
+    #[test]
+    fn test_render_branded_short_card_png() {
+        let tmp = tempdir().unwrap();
+        let out_png = tmp.path().join("branded_card.png");
+
+        let cfg = BrandedCardConfig {
+            org_name: "God-First Generation".into(),
+            tag_text: "#MRG1010 - EPISODE 4".into(),
+            episode_title: "LEARNING WITHOUT COMMITMENT".into(),
+            ..Default::default()
+        };
+
+        let rendered = render_branded_short_card_png(&cfg, &out_png).unwrap();
+        assert!(rendered.exists());
+        assert!(fs::metadata(&rendered).unwrap().len() > 10_000);
     }
 }

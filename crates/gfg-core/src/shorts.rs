@@ -5,16 +5,21 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
+use crate::assets::{
+    render_branded_short_card_png, BrandedCardConfig, CARD_HEIGHT, CARD_WIDTH, SUB_CENTER_X,
+    SUB_CENTER_Y, VIDEO_SLOT_H, VIDEO_SLOT_W, VIDEO_SLOT_X, VIDEO_SLOT_Y,
+};
 use crate::gemini::{call_gemini_json, DEFAULT_GEMINI_MODEL};
 use crate::media::apply_no_window;
-use crate::models::ShortClip;
+use crate::models::{CropRect, ShortClip, TimedWord};
 use crate::render::escape_ffmpeg_filter_path;
-use crate::timeline::{format_ass, format_srt};
+use crate::timeline::{format_ass, format_srt, map_source_time_to_timeline};
 use crate::vtt::{generate_editorial_transcript_text, parse_timestamp_to_seconds, NormalizedCue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShortLayout {
+    BrandedCard,
     VerticalBlur,
     VerticalCrop,
     Square,
@@ -24,6 +29,7 @@ pub enum ShortLayout {
 impl ShortLayout {
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_lowercase().as_str() {
+            "branded_card" | "branded" | "card" | "gfg_card" => Self::BrandedCard,
             "vertical_crop" | "crop" | "portrait" => Self::VerticalCrop,
             "square" | "1:1" => Self::Square,
             "landscape" | "16:9" => Self::Landscape,
@@ -33,9 +39,50 @@ impl ShortLayout {
 
     pub fn dimensions(&self) -> (u32, u32) {
         match self {
-            Self::VerticalBlur | Self::VerticalCrop => (1080, 1920),
+            Self::BrandedCard | Self::VerticalBlur | Self::VerticalCrop => {
+                (CARD_WIDTH, CARD_HEIGHT)
+            }
             Self::Square => (1080, 1080),
             Self::Landscape => (1920, 1080),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleStyle {
+    Static,
+    Highlight,
+}
+
+impl SubtitleStyle {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "highlight" | "karaoke" | "active_word" => Self::Highlight,
+            _ => Self::Static,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ShortRenderConfig {
+    pub layout: ShortLayout,
+    pub burn_captions: bool,
+    pub subtitle_style: SubtitleStyle,
+    pub loudnorm: bool,
+    pub crop: Option<CropRect>,
+    pub branded_card: Option<BrandedCardConfig>,
+}
+
+impl Default for ShortRenderConfig {
+    fn default() -> Self {
+        Self {
+            layout: ShortLayout::BrandedCard,
+            burn_captions: true,
+            subtitle_style: SubtitleStyle::Static,
+            loudnorm: true,
+            crop: None,
+            branded_card: None,
         }
     }
 }
@@ -119,6 +166,257 @@ pub fn extract_cues_for_edited_window(
     out
 }
 
+/// Maps source word-level timestamps through `keeps` and slices them into zero-based Short time.
+/// Falls back to proportional word distribution across `clip_cues` if no raw word timings exist.
+pub fn extract_words_for_edited_window(
+    source_words: Option<&[TimedWord]>,
+    keeps: &[(f64, f64)],
+    clip_cues: &[NormalizedCue],
+    edited_start: f64,
+    edited_end: f64,
+) -> Vec<TimedWord> {
+    if let Some(words) = source_words {
+        let mut mapped = Vec::new();
+        for w in words {
+            if let (Some(ed_s), Some(ed_e)) = (
+                map_source_time_to_timeline(w.start_sec, keeps),
+                map_source_time_to_timeline(w.end_sec, keeps),
+            ) {
+                if ed_e >= edited_start && ed_s <= edited_end {
+                    let s = ((ed_s.max(edited_start) - edited_start) * 1000.0).round() / 1000.0;
+                    let e = ((ed_e.min(edited_end) - edited_start)
+                        .max(s + 0.03)
+                        * 1000.0)
+                        .round()
+                        / 1000.0;
+                    mapped.push(TimedWord {
+                        word: w.word.clone(),
+                        start_sec: s,
+                        end_sec: e,
+                    });
+                }
+            }
+        }
+        if !mapped.is_empty() {
+            return mapped;
+        }
+    }
+
+    // Proportional fallback for manual .vtt files without .words.json
+    let mut synthetic = Vec::new();
+    for cue in clip_cues {
+        let words: Vec<&str> = cue.text.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let total_chars: usize = words.iter().map(|w| w.chars().count().max(1)).sum();
+        let dur = (cue.end_sec - cue.start_sec).max(0.05);
+        let mut cursor = cue.start_sec;
+        for w in words {
+            let weight = w.chars().count().max(1) as f64 / total_chars.max(1) as f64;
+            let w_dur = (dur * weight).max(0.03);
+            let next = (cursor + w_dur).min(cue.end_sec);
+            synthetic.push(TimedWord {
+                word: w.to_string(),
+                start_sec: (cursor * 1000.0).round() / 1000.0,
+                end_sec: (next.max(cursor + 0.02) * 1000.0).round() / 1000.0,
+            });
+            cursor = next;
+        }
+    }
+    synthetic
+}
+
+fn hex_to_ass_bgr(hex: &str) -> String {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        let r = &clean[0..2];
+        let g = &clean[2..4];
+        let b = &clean[4..6];
+        return format!("&H00{}{}{}&", b.to_uppercase(), g.to_uppercase(), r.to_uppercase());
+    }
+    "&H001F6012&".to_string() // Default GFG Forest Green (#12601F) in ASS BGR
+}
+
+fn format_ass_ts(seconds: f64) -> String {
+    let total_cs = (seconds.max(0.0) * 100.0).round() as u64;
+    let cs = total_cs % 100;
+    let total_sec = total_cs / 100;
+    let s = total_sec % 60;
+    let m = (total_sec / 60) % 60;
+    let h = total_sec / 3600;
+    format!("{}:{:02}:{:02}.{:02}", h, m, s, cs)
+}
+
+fn sanitize_ass_word(s: &str) -> String {
+    s.replace('\\', "")
+        .replace('{', "(")
+        .replace('}', ")")
+        .replace('\n', " ")
+}
+
+/// Wraps a slice of words cleanly into balanced lines (max ~28 chars/line) using ASS `\N`.
+fn wrap_ass_words(words: &[String], max_line_chars: usize, highlight_idx: Option<usize>, accent_ass: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current_line = String::new();
+    let mut current_len: usize = 0;
+
+    for (idx, w) in words.iter().enumerate() {
+        let clean = sanitize_ass_word(w);
+        let w_len = clean.chars().count();
+        let formatted = if highlight_idx == Some(idx) {
+            format!("{{\\c{}}}{}{{\\c&H00111111&}}", accent_ass, clean)
+        } else {
+            clean
+        };
+
+        if current_len > 0 && current_len + 1 + w_len > max_line_chars {
+            lines.push(current_line);
+            current_line = formatted;
+            current_len = w_len;
+        } else {
+            if current_len > 0 {
+                current_line.push(' ');
+                current_len += 1;
+            }
+            current_line.push_str(&formatted);
+            current_len += w_len;
+        }
+    }
+    if !current_line.is_empty() {
+        lines.push(current_line);
+    }
+    lines.join("\\N")
+}
+
+/// Generates crisp, centered ASS subtitles positioned mathematically inside the white rectangle
+/// of the 1080x1920 Branded Short Card (`x=540, y=1328`).
+/// Supports both Clean Static Black lines and GFG-Green Active-Word Highlighting!
+pub fn format_branded_card_ass(
+    clip_cues: &[NormalizedCue],
+    clip_words: &[TimedWord],
+    style: SubtitleStyle,
+    accent_hex: &str,
+) -> String {
+    let accent_ass = hex_to_ass_bgr(accent_hex);
+
+    let mut out = format!(
+        "[Script Info]\n\
+ScriptType: v4.00+\n\
+PlayResX: {w}\n\
+PlayResY: {h}\n\
+WrapStyle: 2\n\
+ScaledBorderAndShadow: yes\n\n\
+[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: CardSub,DejaVu Sans,46,&H00111111,&H00111111,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,110,110,0,1\n\n\
+[Events]\n\
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        w = CARD_WIDTH,
+        h = CARD_HEIGHT,
+    );
+
+    match style {
+        SubtitleStyle::Static => {
+            // Chunk words cleanly (max 14 words or natural cue boundary) so every box looks like 2-3 balanced lines
+            for cue in clip_cues {
+                let raw_words: Vec<String> = cue
+                    .text
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect();
+                if raw_words.is_empty() {
+                    continue;
+                }
+                if raw_words.len() <= 14 {
+                    let wrapped = wrap_ass_words(&raw_words, 28, None, &accent_ass);
+                    out.push_str(&format!(
+                        "Dialogue: 0,{},{},CardSub,,0,0,0,,{{\\an5\\pos({},{})}}{}\n",
+                        format_ass_ts(cue.start_sec),
+                        format_ass_ts(cue.end_sec),
+                        SUB_CENTER_X,
+                        SUB_CENTER_Y,
+                        wrapped
+                    ));
+                } else {
+                    // Split overly long cues cleanly across evenly timed halves
+                    let chunk_size = 11usize;
+                    let chunks: Vec<&[String]> = raw_words.chunks(chunk_size).collect();
+                    let step = (cue.end_sec - cue.start_sec) / chunks.len() as f64;
+                    for (ci, ch) in chunks.iter().enumerate() {
+                        let cs = cue.start_sec + step * ci as f64;
+                        let ce = cue.start_sec + step * (ci + 1) as f64;
+                        let wrapped = wrap_ass_words(ch, 28, None, &accent_ass);
+                        out.push_str(&format!(
+                            "Dialogue: 0,{},{},CardSub,,0,0,0,,{{\\an5\\pos({},{})}}{}\n",
+                            format_ass_ts(cs),
+                            format_ass_ts(ce),
+                            SUB_CENTER_X,
+                            SUB_CENTER_Y,
+                            wrapped
+                        ));
+                    }
+                }
+            }
+        }
+        SubtitleStyle::Highlight => {
+            // Group TimedWords into crisp 9-word chunks (2-3 balanced lines) and highlight each spoken word in GFG Green
+            let words = if !clip_words.is_empty() {
+                clip_words.to_vec()
+            } else {
+                extract_words_for_edited_window(None, &[], clip_cues, 0.0, f64::MAX)
+            };
+
+            let mut idx = 0usize;
+            while idx < words.len() {
+                let mut end_idx = (idx + 1).min(words.len());
+                while end_idx < words.len() && (end_idx - idx) < 10 {
+                    let prev_word = &words[end_idx - 1].word;
+                    let gap = words[end_idx].start_sec - words[end_idx - 1].end_sec;
+                    // Break naturally at sentence endings or pauses >= 0.6s once we have at least 4 words
+                    if (end_idx - idx) >= 4
+                        && (prev_word.ends_with('.')
+                            || prev_word.ends_with('?')
+                            || prev_word.ends_with('!')
+                            || gap >= 0.6)
+                    {
+                        break;
+                    }
+                    end_idx += 1;
+                }
+
+                let group = &words[idx..end_idx];
+                let group_strings: Vec<String> = group.iter().map(|w| w.word.clone()).collect();
+
+                for (wi, w) in group.iter().enumerate() {
+                    let w_start = w.start_sec;
+                    let w_end = if wi + 1 < group.len() {
+                        group[wi + 1].start_sec.max(w.end_sec)
+                    } else {
+                        w.end_sec
+                    };
+                    if w_end <= w_start {
+                        continue;
+                    }
+                    let wrapped = wrap_ass_words(&group_strings, 28, Some(wi), &accent_ass);
+                    out.push_str(&format!(
+                        "Dialogue: 0,{},{},CardSub,,0,0,0,,{{\\an5\\pos({},{})}}{}\n",
+                        format_ass_ts(w_start),
+                        format_ass_ts(w_end),
+                        SUB_CENTER_X,
+                        SUB_CENTER_Y,
+                        wrapped
+                    ));
+                }
+
+                idx = end_idx;
+            }
+        }
+    }
+
+    out
+}
+
 #[derive(Debug, Deserialize)]
 struct GeminiShortItem {
     title: String,
@@ -163,7 +461,11 @@ pub async fn detect_shorts_with_gemini(
     let model = model_name
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
-        .or_else(|| std::env::var("GEMINI_MODEL").ok().filter(|m| !m.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("GEMINI_MODEL")
+                .ok()
+                .filter(|m| !m.trim().is_empty())
+        })
         .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
 
     let max_edited_sec = retimed_cues.last().map(|c| c.end_sec).unwrap_or(0.0);
@@ -240,9 +542,11 @@ Cleaned Post-Cut Transcript:
 }
 
 /// Builds the FFmpeg `filter_complex` string for rendering a single Short clip from source keep sub-ranges.
+/// When `layout == ShortLayout::BrandedCard`, expects input `1` to be the 1080x1920 Branded Card PNG.
 pub fn build_short_filtergraph(
     source_subranges: &[(f64, f64)],
     layout: ShortLayout,
+    crop: Option<CropRect>,
     subtitle_ass_path: Option<&Path>,
     loudnorm: bool,
 ) -> (String, String, String) {
@@ -271,8 +575,33 @@ pub fn build_short_filtergraph(
     let mut current_v = "[v_cat]".to_string();
     let mut current_a = "[a_cat]".to_string();
 
+    // Optional normalized Convener webcam region crop (e.g. isolating speaker from Google Meet slide view)
+    if let Some(raw_crop) = crop {
+        let c = raw_crop.clamped();
+        let is_full = c.x <= 0.005 && c.y <= 0.005 && c.w >= 0.99 && c.h >= 0.99;
+        if !is_full {
+            parts.push(format!(
+                ";{current_v}crop=iw*{:.5}:ih*{:.5}:iw*{:.5}:ih*{:.5}[v_cropped]",
+                c.w, c.h, c.x, c.y
+            ));
+            current_v = "[v_cropped]".to_string();
+        }
+    }
+
     // Aspect ratio layout formatting
     match layout {
+        ShortLayout::BrandedCard => {
+            // Scale & fill the 924x560 video slot cleanly, then composite onto the 1080x1920 Branded Card PNG (input 1)
+            parts.push(format!(
+                ";{current_v}scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},setsar=1[v_slot];\
+[1:v][v_slot]overlay={vx}:{vy}:shortest=1[v_framed]",
+                vw = VIDEO_SLOT_W,
+                vh = VIDEO_SLOT_H,
+                vx = VIDEO_SLOT_X,
+                vy = VIDEO_SLOT_Y,
+            ));
+            current_v = "[v_framed]".to_string();
+        }
         ShortLayout::VerticalBlur => {
             parts.push(format!(
                 ";{current_v}split=2[v_bg_in][v_fg_in];\
@@ -356,7 +685,8 @@ pub struct RenderedShort {
 }
 
 /// Renders a single post-cut Short directly from the source video (skipping all approved cuts!)
-/// into `<shorts_dir>/epXX_short_YY_<slug>.mp4` with optional burned-in ASS captions and loudnorm.
+/// into `<shorts_dir>/epXX_short_YY_<slug>.mp4` with optional Branded Card, Convener Crop,
+/// burned-in ASS captions (static or active-word highlight), and loudnorm.
 #[allow(clippy::too_many_arguments)]
 pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
     media_path: P,
@@ -364,10 +694,9 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
     clip: &ShortClip,
     keeps: &[(f64, f64)],
     retimed_cues: &[NormalizedCue],
+    source_words: Option<&[TimedWord]>,
     shorts_dir: O,
-    layout: ShortLayout,
-    burn_captions: bool,
-    loudnorm: bool,
+    config: &ShortRenderConfig,
     ffmpeg_bin: &str,
 ) -> Result<RenderedShort> {
     let src = media_path.as_ref();
@@ -392,7 +721,25 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
     let base_name = format!("ep{:02}_short_{:02}_{}", episode_id, clip.id, slug);
     let out_mp4 = out_dir.join(format!("{}.mp4", base_name));
 
+    // Render 1080x1920 Branded Card template PNG when using BrandedCard layout
+    let branded_card_png: Option<PathBuf> = if config.layout == ShortLayout::BrandedCard {
+        let card_cfg = config.branded_card.clone().unwrap_or_default();
+        let card_png = out_dir.join(format!("_card_ep{:02}.png", episode_id));
+        render_branded_short_card_png(&card_cfg, &card_png)?;
+        Some(card_png)
+    } else {
+        None
+    };
+
     let clip_cues = extract_cues_for_edited_window(retimed_cues, clip.start_sec, clip.end_sec);
+    let clip_words = extract_words_for_edited_window(
+        source_words,
+        keeps,
+        &clip_cues,
+        clip.start_sec,
+        clip.end_sec,
+    );
+
     let mut srt_out_path: Option<String> = None;
     let mut ass_file_path: Option<PathBuf> = None;
 
@@ -401,49 +748,64 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
         if fs::write(&srt_path, format_srt(&clip_cues)).is_ok() {
             srt_out_path = Some(srt_path.to_string_lossy().to_string());
         }
-        if burn_captions {
-            let (w, h) = layout.dimensions();
+        if config.burn_captions {
             let ass_path = out_dir.join(format!("{}.ass", base_name));
-            if fs::write(&ass_path, format_ass(&clip_cues, w, h)).is_ok() {
+            let ass_content = if config.layout == ShortLayout::BrandedCard {
+                let accent = config
+                    .branded_card
+                    .as_ref()
+                    .map(|c| c.accent_color.as_str())
+                    .unwrap_or("#12601F");
+                format_branded_card_ass(&clip_cues, &clip_words, config.subtitle_style, accent)
+            } else {
+                let (w, h) = config.layout.dimensions();
+                format_ass(&clip_cues, w, h)
+            };
+            if fs::write(&ass_path, ass_content).is_ok() {
                 ass_file_path = Some(ass_path);
             }
         }
     }
 
-    let (filter_complex, v_lbl, a_lbl) =
-        build_short_filtergraph(&subranges, layout, ass_file_path.as_deref(), loudnorm);
+    let (filter_complex, v_lbl, a_lbl) = build_short_filtergraph(
+        &subranges,
+        config.layout,
+        config.crop,
+        ass_file_path.as_deref(),
+        config.loudnorm,
+    );
 
     let mut cmd = Command::new(ffmpeg_bin);
     apply_no_window(&mut cmd);
+    cmd.args(["-y", "-v", "error", "-i", src.to_str().unwrap_or_default()]);
+    if let Some(ref card_png) = branded_card_png {
+        cmd.args(["-loop", "1", "-i", card_png.to_str().unwrap_or_default()]);
+    }
+    cmd.args([
+        "-filter_complex",
+        &filter_complex,
+        "-map",
+        &v_lbl,
+        "-map",
+        &a_lbl,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        out_mp4.to_str().unwrap_or_default(),
+    ]);
+
     let output = cmd
-        .args([
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            src.to_str().unwrap_or_default(),
-            "-filter_complex",
-            &filter_complex,
-            "-map",
-            &v_lbl,
-            "-map",
-            &a_lbl,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            out_mp4.to_str().unwrap_or_default(),
-        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -476,14 +838,9 @@ mod tests {
 
     #[test]
     fn test_extract_source_subranges_across_cut() {
-        // Keeps: [0..10] (10s edited), [20..50] (30s edited -> 10..40 edited)
         let keeps = vec![(0.0, 10.0), (20.0, 50.0)];
-
-        // Edited window [5.0 .. 20.0] spans 5..10 of keep #1 and 20..30 of keep #2!
         let sub = extract_source_subranges_for_edited_window(&keeps, 5.0, 20.0);
         assert_eq!(sub, vec![(5.0, 10.0), (20.0, 30.0)]);
-
-        // Edited time 15.0 maps to source 25.0
         assert_eq!(map_edited_time_to_source(15.0, &keeps), Some(25.0));
         assert_eq!(map_edited_time_to_source(5.0, &keeps), Some(5.0));
     }
@@ -517,13 +874,41 @@ mod tests {
     }
 
     #[test]
-    fn test_build_short_filtergraph_vertical_blur() {
+    fn test_build_short_filtergraph_branded_card_with_crop() {
         let sub = vec![(5.0, 15.0), (25.0, 45.0)];
-        let (fg, v, a) = build_short_filtergraph(&sub, ShortLayout::VerticalBlur, None, true);
-        assert!(fg.contains("gblur=sigma=28"));
-        assert!(fg.contains("overlay=(W-w)/2:(H-h)/2[v_framed]"));
+        let crop = Some(CropRect {
+            x: 0.72,
+            y: 0.15,
+            w: 0.26,
+            h: 0.35,
+        });
+        let (fg, v, a) =
+            build_short_filtergraph(&sub, ShortLayout::BrandedCard, crop, None, true);
+        assert!(fg.contains("crop=iw*0.26000:ih*0.35000:iw*0.72000:ih*0.15000[v_cropped]"));
+        assert!(fg.contains("scale=924:560:force_original_aspect_ratio=increase,crop=924:560"));
+        assert!(fg.contains("[1:v][v_slot]overlay=78:537:shortest=1[v_framed]"));
         assert!(fg.contains("loudnorm=I=-14:TP=-1.5:LRA=11[a_norm]"));
         assert_eq!(v, "[v_framed]");
         assert_eq!(a, "[a_norm]");
+    }
+
+    #[test]
+    fn test_format_branded_card_ass_static_and_highlight() {
+        let cues = vec![NormalizedCue {
+            index: 1,
+            start_sec: 0.0,
+            end_sec: 4.0,
+            duration_sec: 4.0,
+            speaker: "".into(),
+            text: "So don't ignore the present for something futuristic.".into(),
+        }];
+        let ass_static = format_branded_card_ass(&cues, &[], SubtitleStyle::Static, "#12601F");
+        assert!(ass_static.contains("Style: CardSub"));
+        assert!(ass_static.contains("\\pos(540,1328)"));
+        assert!(ass_static.contains("So don't ignore"));
+
+        let ass_hl = format_branded_card_ass(&cues, &[], SubtitleStyle::Highlight, "#12601F");
+        assert!(ass_hl.contains("{\\c&H001F6012&}"));
+        assert!(ass_hl.lines().filter(|l| l.starts_with("Dialogue:")).count() >= 8);
     }
 }

@@ -125,6 +125,46 @@ impl Default for SeriesConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct CropRect {
+    /// Normalized [0.0..=1.0] left offset
+    pub x: f64,
+    /// Normalized [0.0..=1.0] top offset
+    pub y: f64,
+    /// Normalized (0.0..=1.0] width
+    pub w: f64,
+    /// Normalized (0.0..=1.0] height
+    pub h: f64,
+}
+
+impl Default for CropRect {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        }
+    }
+}
+
+impl CropRect {
+    pub fn clamped(self) -> Self {
+        let x = self.x.clamp(0.0, 0.95);
+        let y = self.y.clamp(0.0, 0.95);
+        let w = self.w.clamp(0.05, 1.0 - x);
+        let h = self.h.clamp(0.05, 1.0 - y);
+        Self { x, y, w, h }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimedWord {
+    pub word: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShortClip {
     pub id: usize,
@@ -164,6 +204,8 @@ pub struct EpisodeReviewState {
     pub speakers: Vec<SpeakerIntro>,
     #[serde(default)]
     pub shorts: Vec<ShortClip>,
+    #[serde(default)]
+    pub short_crop: Option<CropRect>,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]

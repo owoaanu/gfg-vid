@@ -3,32 +3,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
-use gfg_core::assets::AssetGenerator;
+use gfg_core::assets::{AssetGenerator, BrandedCardConfig};
 use gfg_core::audio::AudioAnalyzer;
 use gfg_core::config::ConfigManager;
 use gfg_core::gemini::{
     GeminiAnalyzer, DEFAULT_GEMINI_MODEL, PROFILE_GFG_CONVENER_PRAYER,
 };
 use gfg_core::media::{
-    extract_waveform_peaks, probe_media, resolve_ffmpeg_bin, resolve_ffprobe_bin, MediaInfo,
-    WaveformData,
+    extract_preview_frame_data_url, extract_waveform_peaks, probe_media,
+    read_image_file_as_data_url, resolve_ffmpeg_bin, resolve_ffprobe_bin, MediaInfo, WaveformData,
 };
 use gfg_core::models::{
-    CutCategory, CutSegment, EpisodeReviewState, ReviewMetrics, SeriesConfig, ShortClip,
+    CropRect, CutCategory, CutSegment, EpisodeReviewState, ReviewMetrics, SeriesConfig, ShortClip,
     SpeakerIntro, YouTubeChapter,
 };
 use gfg_core::packager::ProjectPackager;
 use gfg_core::render::{FFmpegRenderer, RenderOptions};
 use gfg_core::shorts::{
     detect_shorts_with_gemini, map_edited_time_to_source, render_short_clip, RenderedShort,
-    ShortLayout,
+    ShortLayout, ShortRenderConfig, SubtitleStyle,
 };
 use gfg_core::state::StateStore;
 use gfg_core::timeline::{
     calculate_keep_ranges, format_ass, format_srt, retime_chapters_to_timeline,
     retime_cues_to_timeline,
 };
-use gfg_core::transcribe::GroqTranscriber;
+use gfg_core::transcribe::{load_word_timings_for_vtt, GroqTranscriber};
 use gfg_core::vtt::{
     detect_mechanical_cuts, generate_editorial_transcript_text, parse_vtt_file,
     seconds_to_timestamp,
@@ -701,12 +701,80 @@ pub fn map_edited_to_source(episode_id: usize, edited_sec: f64) -> Result<f64, S
 }
 
 #[tauri::command]
+pub async fn extract_preview_frame(
+    episode_id: usize,
+    timestamp_sec: Option<f64>,
+) -> Result<String, String> {
+    let store = StateStore::default();
+    let state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let v_path = resolve_media(&state.video_file);
+    let resolved = fs::canonicalize(&v_path).unwrap_or(v_path);
+    if !resolved.exists() {
+        return Err(format!("Source media not found: {:?}", resolved));
+    }
+
+    let ts = if let Some(t) = timestamp_sec {
+        t.clamp(0.0, state.total_duration_sec.max(0.0))
+    } else {
+        // Default to the midpoint of the cleaned teaching so we capture the Convener on camera!
+        let keeps = calculate_keep_ranges(
+            &state.cuts,
+            state.total_duration_sec,
+            state.padding_sec,
+            0.15,
+        );
+        let edited_dur: f64 = keeps.iter().map(|(s, e)| (e - s).max(0.0)).sum();
+        map_edited_time_to_source(edited_dur * 0.35, &keeps)
+            .unwrap_or((state.total_duration_sec * 0.35).max(1.0))
+    };
+
+    extract_preview_frame_data_url(&resolved, ts)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_short_crop(
+    episode_id: usize,
+    crop: Option<CropRect>,
+) -> Result<Option<CropRect>, String> {
+    let store = StateStore::default();
+    let mut state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let clamped = crop.map(|c| c.clamped());
+    state.short_crop = clamped;
+    store.save_state(&mut state).map_err(|e| e.to_string())?;
+    Ok(clamped)
+}
+
+#[tauri::command]
+pub fn read_image_data_url(path: String) -> Result<String, String> {
+    read_image_file_as_data_url(path).map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
 pub async fn render_shorts(
     app: tauri::AppHandle,
     episode_id: usize,
     layout: Option<String>,
     burn_captions: Option<bool>,
+    subtitle_style: Option<String>,
     loudnorm: Option<bool>,
+    crop: Option<CropRect>,
+    series_hashtag: Option<String>,
+    card_title: Option<String>,
+    org_name: Option<String>,
+    logo_path: Option<String>,
+    bg_image_path: Option<String>,
+    bg_color: Option<String>,
 ) -> Result<RenderShortsResponse, String> {
     let store = StateStore::default();
     let state = store
@@ -750,12 +818,73 @@ pub async fn render_shorts(
     } else {
         Vec::new()
     };
+    let source_words = if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
+        load_word_timings_for_vtt(&state.vtt_file)
+    } else {
+        None
+    };
 
-    let layout_enum = ShortLayout::from_str_lossy(layout.as_deref().unwrap_or("vertical_blur"));
+    let layout_enum = ShortLayout::from_str_lossy(layout.as_deref().unwrap_or("branded_card"));
+    let sub_style = SubtitleStyle::from_str_lossy(
+        subtitle_style
+            .as_deref()
+            .unwrap_or(&app_settings.short_subtitle_style),
+    );
     let use_captions = burn_captions.unwrap_or(true);
     let use_loudnorm = loudnorm.unwrap_or(app_settings.loudnorm);
+    let effective_crop = crop.or(state.short_crop);
+
+    let hashtag = series_hashtag
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| app_settings.series_hashtag.clone());
+    let ep_tag = if hashtag.trim().is_empty() {
+        format!("EPISODE {}", episode_id)
+    } else {
+        format!("{} - EPISODE {}", hashtag.trim(), episode_id)
+    };
+    let title_for_card = card_title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.title.clone());
+    let chosen_bg_color = bg_color
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| app_settings.short_bg_color.clone());
+    let chosen_logo = logo_path
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let s = app_settings.org_logo_path.trim();
+            if s.is_empty() { None } else { Some(s.to_string()) }
+        });
+    let chosen_bg_img = bg_image_path
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let s = app_settings.short_bg_image_path.trim();
+            if s.is_empty() { None } else { Some(s.to_string()) }
+        });
+    let chosen_org = org_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| app_settings.project_name.clone());
+
+    let render_cfg = ShortRenderConfig {
+        layout: layout_enum,
+        burn_captions: use_captions,
+        subtitle_style: sub_style,
+        loudnorm: use_loudnorm,
+        crop: effective_crop,
+        branded_card: Some(BrandedCardConfig {
+            org_name: chosen_org,
+            logo_path: chosen_logo,
+            bg_image_path: chosen_bg_img,
+            bg_color: chosen_bg_color.clone(),
+            bg_wave_color: "#0C4816".to_string(),
+            tag_text: ep_tag,
+            episode_title: title_for_card,
+            accent_color: chosen_bg_color,
+        }),
+    };
+
     let total = selected.len();
     let mut rendered = Vec::with_capacity(total);
+    let ffmpeg_bin = resolve_ffmpeg_bin();
 
     for (idx, clip) in selected.iter().enumerate() {
         let pct = ((idx as f64) / (total as f64) * 100.0).round();
@@ -770,17 +899,15 @@ pub async fn render_shorts(
             },
         );
 
-        let ffmpeg_bin = resolve_ffmpeg_bin();
         let item = render_short_clip(
             &resolved_media,
             episode_id,
             clip,
             &keeps,
             &retimed_cues,
+            source_words.as_deref(),
             &shorts_dir,
-            layout_enum,
-            use_captions,
-            use_loudnorm,
+            &render_cfg,
             &ffmpeg_bin,
         )
         .await
@@ -1132,6 +1259,7 @@ pub async fn ingest_episode(
         chapters,
         speakers,
         shorts: Vec::new(),
+        short_crop: None,
         summary,
         is_finalized: false,
         updated_at: String::new(),
@@ -1311,6 +1439,18 @@ fn default_editorial_profile() -> String {
     PROFILE_GFG_CONVENER_PRAYER.to_string()
 }
 
+fn default_series_hashtag() -> String {
+    "#MRG1010".to_string()
+}
+
+fn default_short_bg_color() -> String {
+    "#12601F".to_string()
+}
+
+fn default_short_subtitle_style() -> String {
+    "static".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub project_name: String,
@@ -1332,6 +1472,16 @@ pub struct AppSettings {
     #[serde(default)]
     pub groq_api_key: String,
     pub branding_template_svg: String,
+    #[serde(default = "default_series_hashtag")]
+    pub series_hashtag: String,
+    #[serde(default)]
+    pub org_logo_path: String,
+    #[serde(default)]
+    pub short_bg_image_path: String,
+    #[serde(default = "default_short_bg_color")]
+    pub short_bg_color: String,
+    #[serde(default = "default_short_subtitle_style")]
+    pub short_subtitle_style: String,
 }
 
 impl Default for AppSettings {
@@ -1339,7 +1489,7 @@ impl Default for AppSettings {
         let key = std::env::var("GEMINI_API_KEY").unwrap_or_default();
         let groq_key = std::env::var("GROQ_API_KEY").unwrap_or_default();
         Self {
-            project_name: "Video Production Project".to_string(),
+            project_name: "God-First Generation".to_string(),
             default_speaker_name: "".to_string(),
             default_speaker_title: "".to_string(),
             output_dir: "output".to_string(),
@@ -1354,6 +1504,11 @@ impl Default for AppSettings {
             gemini_model: default_gemini_model(),
             groq_api_key: groq_key,
             branding_template_svg: "templates/lower_third_template.svg".to_string(),
+            series_hashtag: default_series_hashtag(),
+            org_logo_path: String::new(),
+            short_bg_image_path: String::new(),
+            short_bg_color: default_short_bg_color(),
+            short_subtitle_style: default_short_subtitle_style(),
         }
     }
 }
