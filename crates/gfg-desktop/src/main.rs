@@ -25,6 +25,8 @@ fn main() {
             commands::get_waveform,
             commands::generate_shorts,
             commands::save_shorts,
+            commands::get_short_captions,
+            commands::save_short_captions,
             commands::map_edited_to_source,
             commands::extract_preview_frame,
             commands::save_short_crop,

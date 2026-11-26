@@ -1,8 +1,10 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import {
     generateShorts,
     saveShorts,
+    getShortCaptions,
+    saveShortCaptions,
     renderShorts,
     mapEditedToSource,
     extractPreviewFrame,
@@ -18,6 +20,7 @@
 
   export let episodeId = 1;
   export let episodeTitle = '';
+  export let episodeSummary = '';
   export let currentTime = 0;
   export let shorts = [];
   export let savedCrop = null;
@@ -33,6 +36,24 @@
   let loudnorm = true;
   let tightPacing = true;
   let punchInZoom = true;
+
+  // GFG webinar-flow Editorial Focus (collapsible config)
+  let showEditorialFocus = false;
+  let bigIdea = '';
+  let actionFocus = 'Balanced (Spiritual & Practical)';
+
+  // Collapsible config segments for minimalist workspace
+  let showDesigner = false;
+  let showExportOpts = false;
+
+  // Per-card collapsible drawers & caption proofreading state
+  let expandedArc = {};
+  let expandedCaptions = {};
+  let captionsMap = {};      // clipId -> [{ start_sec, end_sec, text }]
+  let loadingCaptions = {};  // clipId -> bool
+  let savingCaptions = {};   // clipId -> bool
+  let savedNotice = {};      // clipId -> string
+  let copiedClipId = null;
 
   // Branded Card Designer state
   let orgName = 'God-First Generation';
@@ -50,7 +71,6 @@
   let titleStyle = { font_family: 'DejaVu Sans', font_size: 50, font_style: 'bold_italic' };
   let captionFontFamily = 'DejaVu Sans';
   let captionFontStyle = 'bold';
-  let showDesigner = true;
 
   function cssWeightStyle(st) {
     const s = (st || 'bold').toLowerCase();
@@ -111,7 +131,18 @@
     lastEpId = episodeId;
     cardTitle = episodeTitle || '';
     crop = savedCrop ? { ...savedCrop } : { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+    captionsMap = {};
+    expandedCaptions = {};
+    expandedArc = {};
     grabFrame(null);
+  }
+
+  async function toggleDesigner() {
+    showDesigner = !showDesigner;
+    if (showDesigner) {
+      await tick();
+      drawCroppedVideoPreview();
+    }
   }
 
   async function loadBrandingDefaults() {
@@ -299,13 +330,129 @@
     isDetecting = true;
     errorMsg = '';
     try {
-      const detected = await generateShorts(episodeId, targetCount);
+      const detected = await generateShorts(episodeId, targetCount, {
+        bigIdea: bigIdea.trim() || episodeSummary.trim() || null,
+        actionFocus,
+      });
+      captionsMap = {};
+      expandedCaptions = {};
+      expandedArc = {};
       onShortsChange(detected);
     } catch (err) {
       errorMsg = err.message || String(err);
     } finally {
       isDetecting = false;
     }
+  }
+
+  async function toggleCaptionsDrawer(clip) {
+    const isOpen = Boolean(expandedCaptions[clip.id]);
+    expandedCaptions = { ...expandedCaptions, [clip.id]: !isOpen };
+    if (!isOpen && !captionsMap[clip.id]) {
+      await loadClipCaptions(clip.id);
+    }
+  }
+
+  async function loadClipCaptions(clipId) {
+    loadingCaptions = { ...loadingCaptions, [clipId]: true };
+    errorMsg = '';
+    try {
+      const lines = await getShortCaptions(episodeId, clipId, tightPacing);
+      captionsMap = {
+        ...captionsMap,
+        [clipId]: (lines || []).map((c) => ({ ...c })),
+      };
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    } finally {
+      loadingCaptions = { ...loadingCaptions, [clipId]: false };
+    }
+  }
+
+  async function handleSaveClipCaptions(clipId) {
+    const lines = captionsMap[clipId] || [];
+    savingCaptions = { ...savingCaptions, [clipId]: true };
+    errorMsg = '';
+    try {
+      const updatedClip = await saveShortCaptions(episodeId, clipId, lines);
+      const nextShorts = shorts.map((s) => (s.id === clipId ? updatedClip : s));
+      onShortsChange(nextShorts);
+      savedNotice = { ...savedNotice, [clipId]: '✓ Saved' };
+      setTimeout(() => {
+        if (savedNotice[clipId] === '✓ Saved') {
+          savedNotice = { ...savedNotice, [clipId]: '' };
+        }
+      }, 2000);
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    } finally {
+      savingCaptions = { ...savingCaptions, [clipId]: false };
+    }
+  }
+
+  async function handleResetClipCaptions(clipId) {
+    savingCaptions = { ...savingCaptions, [clipId]: true };
+    errorMsg = '';
+    try {
+      const updatedClip = await saveShortCaptions(episodeId, clipId, null);
+      const nextShorts = shorts.map((s) => (s.id === clipId ? updatedClip : s));
+      onShortsChange(nextShorts);
+      await loadClipCaptions(clipId);
+      savedNotice = { ...savedNotice, [clipId]: '↺ Reset to Auto' };
+      setTimeout(() => {
+        if (savedNotice[clipId] === '↺ Reset to Auto') {
+          savedNotice = { ...savedNotice, [clipId]: '' };
+        }
+      }, 2000);
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    } finally {
+      savingCaptions = { ...savingCaptions, [clipId]: false };
+    }
+  }
+
+  function handleRemoveCaptionLine(clipId, idx) {
+    const curr = captionsMap[clipId] || [];
+    captionsMap = {
+      ...captionsMap,
+      [clipId]: curr.filter((_, i) => i !== idx),
+    };
+  }
+
+  async function handleCopyPostCaption(clip) {
+    const parts = [];
+    if (clip.hook) parts.push(`“${clip.hook}”`);
+    if (clip.action_point) parts.push(`\n👉 ${clip.action_point}`);
+    if (seriesHashtag.trim()) parts.push(`\n${seriesHashtag.trim()} #GodFirstGeneration`);
+    try {
+      await navigator.clipboard.writeText(parts.join('\n').trim());
+      copiedClipId = clip.id;
+      setTimeout(() => {
+        if (copiedClipId === clip.id) copiedClipId = null;
+      }, 1800);
+    } catch (err) {
+      errorMsg = 'Clipboard copy failed: ' + (err.message || err);
+    }
+  }
+
+  async function handlePreviewSegment(seg) {
+    try {
+      if (seg.source_start_sec !== null && seg.source_start_sec !== undefined) {
+        onPreviewShort(Number(seg.source_start_sec));
+        return;
+      }
+      const srcTime = await mapEditedToSource(episodeId, seg.start_sec);
+      onPreviewShort(srcTime);
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    }
+  }
+
+  function formatMmSs(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const mins = Math.floor(s / 60);
+    const rem = Math.floor(s % 60);
+    return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
   }
 
   async function persist(updated) {
@@ -448,22 +595,18 @@
 </script>
 
 <section class="shorts-studio">
-  <!-- Top Action Bar -->
+  <!-- Minimalist Top Action Bar -->
   <div class="shorts-toolbar">
     <div class="toolbar-left">
       <div class="title-col">
         <h2>Short-Form Studio <span class="badge-count">{shorts.length}</span></h2>
         <p class="sub-hint">
-          Built directly off your <strong>cleaned post-cut timeline</strong> ({formatDuration(finalDurationSec)}) — zero silences, intros, or glitches included.
+          GFG Youth/Young-Adult Strategy • Post-cut timeline ({formatDuration(finalDurationSec)}) • ≤90s single or stitched clips
         </p>
       </div>
     </div>
 
     <div class="toolbar-actions">
-      <button class="btn-ghost" on:click={() => (showDesigner = !showDesigner)}>
-        {showDesigner ? '🎨 Hide Card Designer' : '🎨 Show Card Designer & Crop'}
-      </button>
-
       <select class="count-select" bind:value={targetCount} disabled={isDetecting} title="Number of Shorts to detect">
         <option value={3}>3 Shorts</option>
         <option value={5}>5 Shorts</option>
@@ -472,14 +615,14 @@
 
       <button class="btn-ai" on:click={handleAutoDetect} disabled={isDetecting}>
         {#if isDetecting}
-          <span class="spinner"></span> Analyzing Cleaned Episode...
+          <span class="spinner"></span> Analyzing...
         {:else}
-          ✨ Auto-Detect Shorts (Gemini)
+          ✨ Auto-Detect Shorts (GFG AI)
         {/if}
       </button>
 
       <button class="btn-ghost" on:click={() => (showAddForm = !showAddForm)}>
-        {showAddForm ? '✕ Close' : '+ Custom Short'}
+        {showAddForm ? '✕ Close' : '+ Custom'}
       </button>
     </div>
   </div>
@@ -488,8 +631,68 @@
     <div class="error-banner">⚠️ {errorMsg}</div>
   {/if}
 
-  <!-- Branded Card Designer + Interactive Convener Cropper + Live 9:16 Preview -->
-  {#if showDesigner}
+  <!-- Collapsible Config 1: GFG Editorial Focus (Big Idea & Action Focus) -->
+  <div class="cfg-accordion" class:is-open={showEditorialFocus}>
+    <button
+      type="button"
+      class="cfg-acc-bar"
+      on:click={() => (showEditorialFocus = !showEditorialFocus)}
+      aria-expanded={showEditorialFocus}
+    >
+      <span class="cfg-acc-left">
+        <span class="cfg-chev">{showEditorialFocus ? '▾' : '▸'}</span>
+        <span class="cfg-title">🎯 GFG Editorial Focus (Big Idea &amp; Action Focus)</span>
+        <span class="cfg-summary font-mono">
+          {bigIdea.trim() ? 'Custom Big Idea' : 'Auto from Episode'} • {actionFocus}
+        </span>
+      </span>
+      <span class="cfg-toggle-hint">{showEditorialFocus ? 'Hide' : 'Configure'}</span>
+    </button>
+
+    {#if showEditorialFocus}
+      <div class="cfg-acc-body focus-grid">
+        <label class="field">
+          <span>Episode Big Idea / Core Message (Optional)</span>
+          <input
+            type="text"
+            placeholder={episodeSummary ? episodeSummary.slice(0, 120) : 'e.g., Friendship is the safest classroom for discernment before romantic commitment'}
+            bind:value={bigIdea}
+          />
+        </label>
+        <label class="field">
+          <span>Audience Action Focus</span>
+          <select bind:value={actionFocus}>
+            <option value="Balanced (Spiritual & Practical)">Balanced (Spiritual &amp; Practical)</option>
+            <option value="Internal Spiritual / Mental Shift">Internal Spiritual / Mental Shift</option>
+            <option value="Tangible Social / Behavioral Action">Tangible Social / Behavioral Action</option>
+          </select>
+        </label>
+        <p class="focus-note">
+          Uses GFG's faith-based youth &amp; young-adult framework: Hook (2–5s verbatim) → Secular-vs-Biblical Contrast Arc → 1 Low-Barrier Action Point (max 90s; allows 2–3 stitched segments).
+        </p>
+      </div>
+    {/if}
+  </div>
+
+  <!-- Collapsible Config 2: Branded Card Designer, Convener Cropper & Typography -->
+  <div class="cfg-accordion" class:is-open={showDesigner}>
+    <button
+      type="button"
+      class="cfg-acc-bar"
+      on:click={toggleDesigner}
+      aria-expanded={showDesigner}
+    >
+      <span class="cfg-acc-left">
+        <span class="cfg-chev">{showDesigner ? '▾' : '▸'}</span>
+        <span class="cfg-title">🎨 Card Designer, Convener Crop &amp; Typography</span>
+        <span class="cfg-summary font-mono">
+          Crop {Math.round(crop.w * 100)}%×{Math.round(crop.h * 100)}% • Logo {logoScalePct}% • {captionFontFamily} {captionFontSize}px
+        </span>
+      </span>
+      <span class="cfg-toggle-hint">{showDesigner ? 'Hide' : 'Customize'}</span>
+    </button>
+
+    {#if showDesigner}
     <div class="designer-panel">
       <!-- LEFT: Convener Webcam Cropper & Branding Controls -->
       <div class="designer-controls">
@@ -739,7 +942,8 @@
         </div>
       </div>
     </div>
-  {/if}
+    {/if}
+  </div>
 
   {#if showAddForm}
     <div class="custom-short-form">
@@ -756,57 +960,78 @@
     </div>
   {/if}
 
-  <!-- Export Configuration Bar -->
+  <!-- Minimalist Export Bar with Collapsible Render Options -->
   {#if shorts.length > 0}
-    <div class="export-bar">
-      <div class="export-options">
-        <label class="opt-group">
-          <span>Layout</span>
-          <select bind:value={layout} disabled={isRendering}>
-            <option value="branded_card">Branded Short Card (GFG Style 9:16)</option>
-            <option value="vertical_blur">9:16 Vertical — Blurred Fit</option>
-            <option value="vertical_crop">9:16 Vertical — Full Portrait Crop</option>
+    <div class="export-bar-wrap">
+      <div class="export-bar">
+        <div class="export-bar-left">
+          <select bind:value={layout} disabled={isRendering} title="Short Video Layout">
+            <option value="branded_card">Branded Card (GFG 9:16)</option>
+            <option value="vertical_blur">9:16 Blurred Fit</option>
+            <option value="vertical_crop">9:16 Portrait Crop</option>
             <option value="square">1:1 Square</option>
             <option value="landscape">16:9 Landscape</option>
           </select>
-        </label>
 
-        <label class="opt-group">
-          <span>Subtitle Style</span>
-          <select bind:value={subtitleStyle} disabled={isRendering || !burnCaptions}>
-            <option value="static">Clean Static Black Lines</option>
-            <option value="highlight">Active-Word Highlight (Brand Green)</option>
-          </select>
-        </label>
+          <button
+            type="button"
+            class="btn-mini"
+            on:click={() => (showExportOpts = !showExportOpts)}
+            aria-expanded={showExportOpts}
+          >
+            {showExportOpts ? '▾ Hide Render Options' : '▸ Render Options'}
+          </button>
 
-        <label class="check-pill">
-          <input type="checkbox" bind:checked={burnCaptions} disabled={isRendering} />
-          <span>Burn-In Captions</span>
-        </label>
+          {#if !showExportOpts}
+            <span class="export-summary font-mono">
+              {burnCaptions ? (subtitleStyle === 'highlight' ? 'Highlight Subs' : 'Static Subs') : 'No Subs'}
+              {tightPacing ? ' • Tight Pacing' : ''}
+              {punchInZoom ? ' • 108% Punch-In' : ''}
+              {loudnorm ? ' • -14 LUFS' : ''}
+            </span>
+          {/if}
+        </div>
 
-        <label class="check-pill" title="Inherits all approved main-video cuts + tight 0.08s padding and strips pauses >= 0.6s inside Shorts">
-          <input type="checkbox" bind:checked={tightPacing} disabled={isRendering} />
-          <span>⚡ Tight Pacing (≥0.6s)</span>
-        </label>
-
-        <label class="check-pill" title="Alternates subtle 100% ↔ 108% zoom across internal jump-cuts so silence/semantic cuts look seamless">
-          <input type="checkbox" bind:checked={punchInZoom} disabled={isRendering} />
-          <span>🔍 Punch-In Cuts (108%)</span>
-        </label>
-
-        <label class="check-pill">
-          <input type="checkbox" bind:checked={loudnorm} disabled={isRendering} />
-          <span>-14 LUFS</span>
-        </label>
+        <button class="btn-export-shorts" on:click={handleBatchRender} disabled={isRendering || selectedCount === 0}>
+          {#if isRendering}
+            <span class="spinner"></span> Exporting...
+          {:else}
+            🚀 Export Selected ({selectedCount})
+          {/if}
+        </button>
       </div>
 
-      <button class="btn-export-shorts" on:click={handleBatchRender} disabled={isRendering || selectedCount === 0}>
-        {#if isRendering}
-          <span class="spinner"></span> Exporting in Background...
-        {:else}
-          🚀 Export Selected Shorts ({selectedCount})
-        {/if}
-      </button>
+      {#if showExportOpts}
+        <div class="export-options-drawer">
+          <label class="opt-group">
+            <span>Subtitle Style</span>
+            <select bind:value={subtitleStyle} disabled={isRendering || !burnCaptions}>
+              <option value="static">Clean Static Black Lines</option>
+              <option value="highlight">Active-Word Highlight (Brand Green)</option>
+            </select>
+          </label>
+
+          <label class="check-pill">
+            <input type="checkbox" bind:checked={burnCaptions} disabled={isRendering} />
+            <span>Burn-In Captions</span>
+          </label>
+
+          <label class="check-pill" title="Inherits all approved main-video cuts + tight 0.08s padding and strips pauses >= 0.6s inside Shorts">
+            <input type="checkbox" bind:checked={tightPacing} disabled={isRendering} />
+            <span>⚡ Tight Pacing (≥0.6s)</span>
+          </label>
+
+          <label class="check-pill" title="Alternates subtle 100% ↔ 108% zoom across internal jump-cuts so silence/semantic cuts look seamless">
+            <input type="checkbox" bind:checked={punchInZoom} disabled={isRendering} />
+            <span>🔍 Punch-In (108%)</span>
+          </label>
+
+          <label class="check-pill">
+            <input type="checkbox" bind:checked={loudnorm} disabled={isRendering} />
+            <span>-14 LUFS</span>
+          </label>
+        </div>
+      {/if}
     </div>
   {/if}
 
@@ -826,7 +1051,7 @@
     <div class="empty-shorts">
       <div class="empty-icon">📱</div>
       <h3>No Short-Form Clips Yet</h3>
-      <p>Adjust your Convener crop box above, then click <strong>✨ Auto-Detect Shorts</strong> to pull the top 30–75s clips from your cleaned episode.</p>
+      <p>Click <strong>✨ Auto-Detect Shorts (GFG AI)</strong> to pull the best ≤90s clips (Hook → Contrast Arc → Action Point) from your cleaned episode.</p>
     </div>
   {:else}
     <div class="shorts-grid">
@@ -837,8 +1062,14 @@
               <input type="checkbox" checked={clip.selected} on:change={() => handleToggleSelect(clip.id)} />
               <span class="clip-num font-mono">#{clip.id}</span>
             </label>
-            <span class="score-pill font-mono">Score {clip.score}/100</span>
-            <span class="dur-pill font-mono">{formatDuration(clip.end_sec - clip.start_sec)}</span>
+            <span class="score-pill font-mono">{clip.score}/100</span>
+            <span class="dur-pill font-mono">{formatDuration(clip.duration_sec || (clip.end_sec - clip.start_sec))}</span>
+            {#if clip.segments && clip.segments.length > 1}
+              <span class="stitch-pill font-mono" title="Multi-segment stitched Short">🧵 {clip.segments.length}-Part</span>
+            {/if}
+            {#if clip.custom_captions && clip.custom_captions.length > 0}
+              <span class="proofread-pill font-mono" title="Subtitles proofread & customized">✓ Proofread</span>
+            {/if}
             <button class="btn-del" on:click={() => handleDelete(clip.id)} title="Delete Short">🗑</button>
           </div>
 
@@ -856,6 +1087,22 @@
             <p class="clip-reason">{clip.reason}</p>
           {/if}
 
+          <!-- Multi-segment stitch timeline pills (if stitched) -->
+          {#if clip.segments && clip.segments.length > 1}
+            <div class="segments-strip">
+              {#each clip.segments as seg, si}
+                <button
+                  type="button"
+                  class="seg-chip font-mono"
+                  on:click={() => handlePreviewSegment(seg)}
+                  title="Jump to segment {si + 1} in video player"
+                >
+                  ▶ P{si + 1}: {formatMmSs(seg.start_sec)}–{formatMmSs(seg.end_sec)}
+                </button>
+              {/each}
+            </div>
+          {/if}
+
           <div class="bounds-row">
             <label class="bound-field font-mono">
               <span>Start</span>
@@ -866,10 +1113,117 @@
               <span>End</span>
               <input type="number" step="0.5" min="1" bind:value={clip.end_sec} on:change={() => handleUpdateClip(clip)} />
             </label>
-            <button class="btn-preview" on:click={() => handlePreview(clip)}>
+            <button class="btn-preview" on:click={() => handlePreview(clip)} title="Expand top player and preview this Short">
               ▶ Preview
             </button>
           </div>
+
+          <!-- Per-Card Collapsible Drawers: Arc & Action + Proofread Captions -->
+          <div class="card-drawers-bar">
+            {#if clip.narrative_arc || clip.action_point || clip.editing_tips}
+              <button
+                type="button"
+                class="drawer-btn"
+                class:active={Boolean(expandedArc[clip.id])}
+                on:click={() => (expandedArc = { ...expandedArc, [clip.id]: !expandedArc[clip.id] })}
+              >
+                {expandedArc[clip.id] ? '▾' : '▸'} 💡 Arc &amp; Action
+              </button>
+            {/if}
+
+            <button
+              type="button"
+              class="drawer-btn"
+              class:active={Boolean(expandedCaptions[clip.id])}
+              on:click={() => toggleCaptionsDrawer(clip)}
+            >
+              {expandedCaptions[clip.id] ? '▾' : '▸'} 📝 Proofread Captions
+              {#if captionsMap[clip.id]}
+                <span class="mini-cnt font-mono">({captionsMap[clip.id].length})</span>
+              {/if}
+            </button>
+          </div>
+
+          {#if expandedArc[clip.id]}
+            <div class="arc-drawer">
+              {#if clip.narrative_arc}
+                <div class="arc-item">
+                  <span class="arc-label">Narrative Arc</span>
+                  <p>{clip.narrative_arc}</p>
+                </div>
+              {/if}
+              {#if clip.action_point}
+                <div class="arc-item">
+                  <span class="arc-label">Audience Action Point</span>
+                  <p class="action-highlight">{clip.action_point}</p>
+                </div>
+              {/if}
+              {#if clip.editing_tips}
+                <div class="arc-item">
+                  <span class="arc-label">Editing Notes</span>
+                  <p>{clip.editing_tips}</p>
+                </div>
+              {/if}
+              <button type="button" class="btn-mini" on:click={() => handleCopyPostCaption(clip)}>
+                {copiedClipId === clip.id ? '✓ Copied Post Caption' : '📋 Copy Hook + Action Caption'}
+              </button>
+            </div>
+          {/if}
+
+          {#if expandedCaptions[clip.id]}
+            <div class="captions-drawer">
+              {#if loadingCaptions[clip.id]}
+                <div class="cap-loading">Loading exact burned-in caption lines...</div>
+              {:else if !captionsMap[clip.id] || captionsMap[clip.id].length === 0}
+                <div class="cap-loading">No transcript cues found in this clip window.</div>
+              {:else}
+                <div class="cap-header-row">
+                  <span class="cap-hint">Edit any misheard words below — burned captions &amp; .srt will use your exact text.</span>
+                  {#if savedNotice[clip.id]}
+                    <span class="cap-saved-tag">{savedNotice[clip.id]}</span>
+                  {/if}
+                </div>
+                <div class="cap-lines-list">
+                  {#each captionsMap[clip.id] as cue, idx}
+                    <div class="cap-line-row">
+                      <span class="cap-ts font-mono">{formatMmSs(cue.start_sec)}</span>
+                      <input
+                        type="text"
+                        class="cap-input"
+                        bind:value={cue.text}
+                        aria-label="Caption line {idx + 1}"
+                      />
+                      <button
+                        type="button"
+                        class="cap-rm-btn"
+                        on:click={() => handleRemoveCaptionLine(clip.id, idx)}
+                        title="Remove caption line"
+                      >✕</button>
+                    </div>
+                  {/each}
+                </div>
+                <div class="cap-actions">
+                  <button
+                    type="button"
+                    class="btn-cap-save"
+                    on:click={() => handleSaveClipCaptions(clip.id)}
+                    disabled={savingCaptions[clip.id]}
+                  >
+                    {savingCaptions[clip.id] ? 'Saving...' : '💾 Save Captions'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-mini"
+                    on:click={() => handleResetClipCaptions(clip.id)}
+                    disabled={savingCaptions[clip.id]}
+                    title="Discard edits and regenerate from episode transcript"
+                  >
+                    ↺ Reset to Auto
+                  </button>
+                </div>
+              {/if}
+            </div>
+          {/if}
         </div>
       {/each}
     </div>
@@ -926,15 +1280,97 @@
     flex-wrap: wrap;
   }
 
+  /* Collapsible Config Accordions */
+  .cfg-accordion {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+
+  .cfg-acc-bar {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.6rem 1rem;
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .cfg-acc-bar:hover {
+    background: rgba(255, 255, 255, 0.03);
+  }
+
+  .cfg-acc-left {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+  }
+
+  .cfg-chev {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+    width: 12px;
+    display: inline-block;
+  }
+
+  .cfg-title {
+    font-size: 0.82rem;
+    font-weight: 700;
+  }
+
+  .cfg-summary {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 0.1rem 0.48rem;
+    border-radius: 999px;
+  }
+
+  .cfg-toggle-hint {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+  }
+
+  .cfg-acc-body {
+    padding: 0.85rem 1rem 1rem;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .focus-grid {
+    display: grid;
+    grid-template-columns: 1.5fr 1fr;
+    gap: 0.75rem;
+  }
+
+  @media (max-width: 780px) {
+    .focus-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .focus-note {
+    grid-column: 1 / -1;
+    margin: 0;
+    font-size: 0.73rem;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
   /* Branded Card Designer */
   .designer-panel {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 290px;
     gap: 1.25rem;
-    padding: 1.15rem;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
+    padding: 1rem 1.15rem;
+    border-top: 1px solid var(--border-subtle);
   }
 
   @media (max-width: 960px) {
@@ -1433,23 +1869,42 @@
     width: 90px;
   }
 
+  .export-bar-wrap {
+    background: rgba(16, 185, 129, 0.06);
+    border: 1px solid rgba(16, 185, 129, 0.25);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+
   .export-bar {
     display: flex;
     justify-content: space-between;
     align-items: center;
     flex-wrap: wrap;
-    gap: 0.9rem;
-    padding: 0.85rem 1.15rem;
-    background: rgba(16, 185, 129, 0.07);
-    border: 1px solid rgba(16, 185, 129, 0.28);
-    border-radius: var(--radius-md);
+    gap: 0.75rem;
+    padding: 0.65rem 0.95rem;
   }
 
-  .export-options {
+  .export-bar-left {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 0.9rem;
+    gap: 0.55rem;
+  }
+
+  .export-summary {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+  }
+
+  .export-options-drawer {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.85rem;
+    padding: 0.7rem 0.95rem;
+    border-top: 1px solid rgba(16, 185, 129, 0.2);
+    background: rgba(10, 14, 23, 0.35);
   }
 
   .opt-group {
@@ -1655,6 +2110,209 @@
 
   .btn-preview:hover {
     background: rgba(99, 102, 241, 0.3);
+  }
+
+  .stitch-pill {
+    font-size: 0.68rem;
+    padding: 0.14rem 0.45rem;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.16);
+    color: #fcd34d;
+  }
+
+  .proofread-pill {
+    font-size: 0.68rem;
+    padding: 0.14rem 0.45rem;
+    border-radius: 999px;
+    background: rgba(34, 197, 94, 0.18);
+    color: #86efac;
+  }
+
+  .segments-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .seg-chip {
+    background: rgba(245, 158, 11, 0.1);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    color: #fde68a;
+    border-radius: 4px;
+    padding: 0.16rem 0.45rem;
+    font-size: 0.68rem;
+    cursor: pointer;
+  }
+
+  .seg-chip:hover {
+    background: rgba(245, 158, 11, 0.22);
+  }
+
+  .card-drawers-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    margin-top: 0.25rem;
+    padding-top: 0.45rem;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .drawer-btn {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    border-radius: var(--radius-sm);
+    padding: 0.26rem 0.58rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .drawer-btn:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .drawer-btn.active {
+    background: rgba(99, 102, 241, 0.16);
+    border-color: rgba(99, 102, 241, 0.45);
+    color: #c7d2fe;
+  }
+
+  .mini-cnt {
+    font-size: 0.66rem;
+    opacity: 0.8;
+  }
+
+  .arc-drawer,
+  .captions-drawer {
+    background: rgba(10, 14, 23, 0.65);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.65rem 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .arc-item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.14rem;
+  }
+
+  .arc-label {
+    font-size: 0.65rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+
+  .arc-item p {
+    margin: 0;
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+    line-height: 1.42;
+  }
+
+  .action-highlight {
+    color: #86efac !important;
+    font-weight: 500;
+  }
+
+  .cap-loading {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    padding: 0.35rem 0;
+  }
+
+  .cap-header-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .cap-hint {
+    font-size: 0.69rem;
+    color: var(--text-muted);
+  }
+
+  .cap-saved-tag {
+    font-size: 0.69rem;
+    font-weight: 700;
+    color: #4ade80;
+  }
+
+  .cap-lines-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.32rem;
+    max-height: 230px;
+    overflow-y: auto;
+    padding-right: 0.15rem;
+  }
+
+  .cap-line-row {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .cap-ts {
+    font-size: 0.68rem;
+    color: var(--accent-cyan);
+    min-width: 38px;
+    flex-shrink: 0;
+  }
+
+  .cap-input {
+    flex: 1;
+    min-width: 0;
+    padding: 0.28rem 0.5rem !important;
+    font-size: 0.75rem !important;
+  }
+
+  .cap-rm-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 0.72rem;
+    padding: 0.15rem 0.3rem;
+  }
+
+  .cap-rm-btn:hover {
+    color: #f87171;
+  }
+
+  .cap-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin-top: 0.15rem;
+  }
+
+  .btn-cap-save {
+    background: linear-gradient(135deg, #10b981, #059669);
+    color: #fff;
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 0.32rem 0.72rem;
+    font-size: 0.74rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .btn-cap-save:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
   }
 
   .spinner {

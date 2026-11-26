@@ -99,6 +99,33 @@
   let lastMasterResult = null;
   let tagsInput = '';
 
+  // Minimalist collapsible accordion state so all finishing stages are visible at a glance
+  let openSections = {
+    preview: true,
+    assembly: false,
+    lowerThird: false,
+    callouts: false,
+    master: true,
+  };
+
+  $: allOpen = Object.values(openSections).every(Boolean);
+
+  function toggleSection(key) {
+    openSections = { ...openSections, [key]: !openSections[key] };
+  }
+
+  function setAllSections(open) {
+    openSections = {
+      preview: open,
+      assembly: open,
+      lowerThird: open,
+      callouts: open,
+      master: open,
+    };
+  }
+
+  $: activeCalloutCount = (cfg.callouts || []).filter((c) => c.enabled).length;
+
   // New callout quick form
   let newCalloutText = 'godfirstgeneration.org/community';
   let newCalloutTime = 30;
@@ -253,6 +280,7 @@
     activePreviewCalloutCustomPath = co.custom_png_path || '';
     activeCalloutCustomPngUrl = await loadImg(activePreviewCalloutCustomPath);
     previewMode = 'callout';
+    openSections = { ...openSections, preview: true };
   }
 
   async function persist() {
@@ -416,6 +444,7 @@
       previewVideoDur = res.duration_sec || 0;
       previewVideoUrl = `http://127.0.0.1:${res.stream_port}/stream?path=${encodeURIComponent(res.preview_path)}&t=${Date.now()}`;
       previewMode = 'video';
+      openSections = { ...openSections, preview: true };
     } catch (err) {
       errorMsg = err.message || String(err);
     } finally {
@@ -475,12 +504,20 @@
 <section class="finishing-studio">
   <div class="fin-header">
     <div>
-      <h2>All-In-One Finishing &amp; Release Studio</h2>
+      <h2>Finishing &amp; Release Studio</h2>
       <p class="sub-hint">
-        Assembles <strong>Intro → Episode Thumbnail → Cleaned Teaching ({formatDuration(finalDurationSec)}) + Lower-Thirds &amp; Callouts → Static Outro</strong> with fading BG music &amp; YouTube mastering — zero Kdenlive needed.
+        Intro → Thumbnail → Cleaned Teaching ({formatDuration(finalDurationSec)}) + Lower-Thirds &amp; Callouts → Outro
       </p>
     </div>
     <div class="fin-header-status">
+      <button
+        type="button"
+        class="btn-mini"
+        on:click={() => setAllSections(!allOpen)}
+        title={allOpen ? 'Collapse all finishing sections' : 'Expand all finishing sections'}
+      >
+        {allOpen ? 'Collapse All ▴' : 'Expand All ▾'}
+      </button>
       {#if isSaving}
         <span class="save-badge">Saving...</span>
       {:else}
@@ -493,23 +530,33 @@
     <div class="error-banner">⚠️ {errorMsg}</div>
   {/if}
 
-  <!-- LIVE 16:9 BROADCAST PREVIEW MONITOR (BEFORE FULL RENDER) -->
-  <div class="fin-card preview-monitor-card">
-    <div class="card-head">
-      <div class="preview-title-col">
-        <h3>📺 Live 16:9 Broadcast Preview (Check Everything Before Rendering)</h3>
-        <span class="mini-note">Inspect every overlay over your real episode frame, or render a fast ~15s video+music test clip.</span>
-      </div>
+  <!-- LIVE 16:9 BROADCAST PREVIEW MONITOR (COLLAPSIBLE) -->
+  <div class="fin-card preview-monitor-card" class:is-collapsed={!openSections.preview}>
+    <div class="card-head acc-head">
+      <button
+        type="button"
+        class="acc-toggle"
+        on:click={() => toggleSection('preview')}
+        aria-expanded={openSections.preview}
+      >
+        <span class="acc-chev">{openSections.preview ? '▾' : '▸'}</span>
+        <h3>📺 Live 16:9 Broadcast Preview</h3>
+        <span class="acc-summary font-mono">
+          {previewVideoUrl ? `Sample ${previewVideoDur.toFixed(0)}s ready` : `Stage: ${previewMode.replace('_', ' ')}`}
+        </span>
+      </button>
       <div class="preview-actions-row">
-        <button
-          type="button"
-          class="btn-mini"
-          on:click={() => grabEpisodeFrame(currentTime > 0 ? currentTime : null)}
-          disabled={isLoadingFrame}
-          title="Capture the current video player frame as preview background"
-        >
-          {isLoadingFrame ? 'Grabbing...' : '📷 Grab Playhead Frame'}
-        </button>
+        {#if openSections.preview}
+          <button
+            type="button"
+            class="btn-mini"
+            on:click={() => grabEpisodeFrame(currentTime > 0 ? currentTime : null)}
+            disabled={isLoadingFrame}
+            title="Capture the current video player frame as preview background"
+          >
+            {isLoadingFrame ? 'Grabbing...' : '📷 Grab Frame'}
+          </button>
+        {/if}
         <button
           type="button"
           class="btn-preview-clip"
@@ -518,31 +565,32 @@
           title="Renders a fast ~15s 720p test MP4 with Intro + Thumbnail + Lower-Third + Callout + Outro + BG Music Fades"
         >
           {#if isRenderingPreview}
-            <span class="spinner"></span> Building ~15s Test Video...
+            <span class="spinner"></span> Building ~15s Test...
           {:else}
-            ⚡ Render ~15s Video &amp; Audio Preview
+            ⚡ ~15s Video Preview
           {/if}
         </button>
       </div>
     </div>
 
+    {#if openSections.preview}
     <!-- Scene Switcher Tabs -->
     <div class="preview-scene-tabs">
       <button type="button" class="scene-tab" class:active={previewMode === 'thumbnail'} on:click={() => (previewMode = 'thumbnail')}>
-        1. Thumbnail Card ({cfg.thumbnail_hold_sec}s)
+        1. Thumbnail ({cfg.thumbnail_hold_sec}s)
       </button>
       <button type="button" class="scene-tab" class:active={previewMode === 'speaker_lt'} on:click={() => (previewMode = 'speaker_lt')}>
         2. Speaker Lower-Third
       </button>
       <button type="button" class="scene-tab" class:active={previewMode === 'callout'} on:click={() => (previewMode = 'callout')}>
-        3. Centered Callout Banner
+        3. Callout Banner
       </button>
       <button type="button" class="scene-tab" class:active={previewMode === 'outro'} on:click={() => (previewMode = 'outro')}>
-        4. Static Outro ({cfg.outro_hold_sec}s)
+        4. Outro ({cfg.outro_hold_sec}s)
       </button>
       {#if previewVideoUrl}
         <button type="button" class="scene-tab video-ready" class:active={previewMode === 'video'} on:click={() => (previewMode = 'video')}>
-          ▶️ Play Rendered Sample ({previewVideoDur.toFixed(0)}s)
+          ▶️ Play Sample ({previewVideoDur.toFixed(0)}s)
         </button>
       {/if}
     </div>
@@ -562,7 +610,7 @@
           <img src={thumbPreviewUrl} alt="Episode Thumbnail Preview" class="stage-bg-img contain" />
         {:else}
           <div class="stage-empty">
-            <span>No Episode Thumbnail selected yet — pick one in Step 2 below to preview how it appears before the opening prayer.</span>
+            <span>No Episode Thumbnail selected yet — expand Step 1 below to pick one.</span>
           </div>
         {/if}
       {:else if previewMode === 'outro'}
@@ -570,7 +618,7 @@
           <img src={outroPreviewUrl} alt="Static Outro Preview" class="stage-bg-img contain" />
         {:else}
           <div class="stage-empty">
-            <span>No Static Outro Card selected yet — set your default in ⚙️ Settings or pick one in Step 4 below.</span>
+            <span>No Static Outro Card selected yet — set in ⚙️ Settings or expand Step 1 below.</span>
           </div>
         {/if}
       {:else}
@@ -637,15 +685,27 @@
         {/if}
       {/if}
     </div>
+    {/if}
   </div>
 
-  <!-- 1. ASSEMBLY SEQUENCE STRIP -->
-  <div class="fin-card">
-    <div class="card-head">
-      <h3>1. Episode Assembly Sequence &amp; Intro/Outro BG Music</h3>
-      <span class="mini-note">Global defaults from Settings apply automatically — override per episode below.</span>
+  <!-- 1. ASSEMBLY SEQUENCE STRIP (COLLAPSIBLE) -->
+  <div class="fin-card" class:is-collapsed={!openSections.assembly}>
+    <div class="card-head acc-head">
+      <button
+        type="button"
+        class="acc-toggle"
+        on:click={() => toggleSection('assembly')}
+        aria-expanded={openSections.assembly}
+      >
+        <span class="acc-chev">{openSections.assembly ? '▾' : '▸'}</span>
+        <h3>1. Assembly Sequence &amp; BG Music</h3>
+        <span class="acc-summary font-mono">
+          {effectiveIntro ? 'Intro ✓' : 'No Intro'} • Thumb {cfg.thumbnail_image_path ? `${cfg.thumbnail_hold_sec}s` : '—'} • Outro {effectiveOutro ? `${cfg.outro_hold_sec}s` : '—'} • {effectiveMusic ? `Music ${cfg.bg_music_volume_db}dB` : 'No Music'}
+        </span>
+      </button>
     </div>
 
+    {#if openSections.assembly}
     <div class="assembly-grid">
       <!-- Intro Video -->
       <div class="slot-box">
@@ -667,7 +727,7 @@
         <div class="slot-badge">STEP 2 • BEFORE PRAYER</div>
         <div class="slot-title">Episode Thumbnail Card</div>
         {#if thumbPreviewUrl}
-          <button type="button" class="slot-thumb-btn" on:click={() => (previewMode = 'thumbnail')} title="Inspect Thumbnail on 16:9 monitor">
+          <button type="button" class="slot-thumb-btn" on:click={() => { previewMode = 'thumbnail'; openSections = { ...openSections, preview: true }; }} title="Inspect Thumbnail on 16:9 monitor">
             <img src={thumbPreviewUrl} alt="Thumbnail preview" class="slot-thumb" />
           </button>
         {:else}
@@ -699,7 +759,7 @@
         <div class="slot-badge">STEP 4 • OUTRO</div>
         <div class="slot-title">Static Outro Card</div>
         {#if outroPreviewUrl}
-          <button type="button" class="slot-thumb-btn" on:click={() => (previewMode = 'outro')} title="Inspect Outro on 16:9 monitor">
+          <button type="button" class="slot-thumb-btn" on:click={() => { previewMode = 'outro'; openSections = { ...openSections, preview: true }; }} title="Inspect Outro on 16:9 monitor">
             <img src={outroPreviewUrl} alt="Outro card preview" class="slot-thumb" />
           </button>
         {:else}
@@ -744,321 +804,357 @@
         </label>
       </div>
     </div>
+    {/if}
   </div>
 
-  <!-- 2. GRAPHICS OVERLAYS: OFFICIAL BLANK TEMPLATES + CUSTOM PNG OVERRIDES -->
-  <div class="overlays-grid">
-    <!-- Left: Speaker Lower-Third (Official Blank PNG Template + Override) -->
-    <div class="fin-card">
-      <div class="card-head">
+  <!-- 2. CONVENER SPEAKER LOWER-THIRD (COLLAPSIBLE) -->
+  <div class="fin-card" class:is-collapsed={!openSections.lowerThird}>
+    <div class="card-head acc-head">
+      <button
+        type="button"
+        class="acc-toggle"
+        on:click={() => toggleSection('lowerThird')}
+        aria-expanded={openSections.lowerThird}
+      >
+        <span class="acc-chev">{openSections.lowerThird ? '▾' : '▸'}</span>
         <h3>2. Convener Speaker Lower-Third</h3>
-        <label class="toggle-inline">
-          <input type="checkbox" bind:checked={cfg.show_speaker_lower_third} on:change={persist} />
-          <span>Enabled</span>
-        </label>
-      </div>
-
-      <!-- Exact Official Blank Template Preview -->
-      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-      <div class="lt-preview-stage" on:click={() => (previewMode = 'speaker_lt')} title="Click to preview on 16:9 monitor above">
-        {#if customLtPreviewUrl}
-          <img src={customLtPreviewUrl} alt="Custom Speaker Lower Third" class="custom-ov-img" />
-        {:else}
-          <svg viewBox="0 0 768 144" class="template-svg-preview">
-            <image href={blankSpeakerLtUrl} x="0" y="0" width="768" height="144" />
-            <text
-              x="176"
-              y="68"
-              font-family={speakerNameFf}
-              font-size={speakerNameFs}
-              font-weight={speakerNameMeta.weight}
-              font-style={speakerNameMeta.style}
-              fill="#0A0A0A"
-              letter-spacing="0.5"
-            >{displaySpeakerName}</text>
-            <text
-              x="176"
-              y="130"
-              font-family={speakerRoleFf}
-              font-size={speakerRoleFs}
-              font-weight={speakerRoleMeta.weight}
-              font-style={speakerRoleMeta.style}
-              fill="#FFFFFF"
-              letter-spacing="4.0"
-            >{displaySpeakerRole}</text>
-          </svg>
-        {/if}
-      </div>
-
-      <div class="form-2col">
-        <label class="field">
-          <span>Speaker Name</span>
-          <input
-            type="text"
-            placeholder="Joseph Mayaki"
-            bind:value={cfg.speaker_name}
-            on:focus={() => (previewMode = 'speaker_lt')}
-            on:blur={persist}
-          />
-        </label>
-        <label class="field">
-          <span>Role / Title</span>
-          <input
-            type="text"
-            placeholder="CONVENER"
-            bind:value={cfg.speaker_role}
-            on:focus={() => (previewMode = 'speaker_lt')}
-            on:blur={persist}
-          />
-        </label>
-        <label class="field">
-          <span>Appear at (sec into teaching)</span>
-          <input type="number" min="0" step="1" bind:value={cfg.speaker_lt_start_sec} on:change={persist} />
-        </label>
-        <label class="field">
-          <span>Hold Duration (sec)</span>
-          <input type="number" min="2" max="20" step="0.5" bind:value={cfg.speaker_lt_duration_sec} on:change={persist} />
-        </label>
-      </div>
-
-      <!-- Adjustable Typography: Name & Role -->
-      <div class="typo-box">
-        <div class="typo-row">
-          <span class="typo-label">Name Font</span>
-          <select
-            class="typo-font"
-            bind:value={cfg.speaker_name_style.font_family}
-            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
-          >
-            {#each availableFonts as f}<option value={f}>{f}</option>{/each}
-          </select>
-          <select
-            class="typo-style"
-            bind:value={cfg.speaker_name_style.font_style}
-            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
-          >
-            <option value="normal">Regular</option>
-            <option value="bold">Bold</option>
-            <option value="italic">Italic</option>
-            <option value="bold_italic">Bold Italic</option>
-          </select>
-          <input
-            type="number"
-            min="18"
-            max="56"
-            step="1"
-            class="typo-size"
-            bind:value={cfg.speaker_name_style.font_size}
-            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
-            title="Speaker Name font size (px)"
-          />
-          <span class="typo-unit">px</span>
-        </div>
-
-        <div class="typo-row">
-          <span class="typo-label">Role Font</span>
-          <select
-            class="typo-font"
-            bind:value={cfg.speaker_role_style.font_family}
-            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
-          >
-            {#each availableFonts as f}<option value={f}>{f}</option>{/each}
-          </select>
-          <select
-            class="typo-style"
-            bind:value={cfg.speaker_role_style.font_style}
-            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
-          >
-            <option value="normal">Regular</option>
-            <option value="bold">Bold</option>
-            <option value="italic">Italic</option>
-            <option value="bold_italic">Bold Italic</option>
-          </select>
-          <input
-            type="number"
-            min="11"
-            max="28"
-            step="1"
-            class="typo-size"
-            bind:value={cfg.speaker_role_style.font_size}
-            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
-            title="Role font size (px)"
-          />
-          <span class="typo-unit">px</span>
-        </div>
-      </div>
-
-      <div class="custom-png-row">
-        <button type="button" class="btn-mini" on:click={() => pickAsset('speaker_lt')}>🖼️ Custom PNG Override</button>
-        {#if cfg.custom_speaker_lt_png}
-          <button type="button" class="btn-clear" on:click={async () => { cfg.custom_speaker_lt_png = null; await persist(); await refreshPreviews(); }}>Use Official GFG Template</button>
-        {/if}
-        <span class="font-mono mini-path">
-          {effectiveSpeakerLtPng ? `Override: ${baseName(effectiveSpeakerLtPng)}` : 'Official GFG blank template'}
+        <span class="acc-summary font-mono">
+          {cfg.show_speaker_lower_third ? `${displaySpeakerName} • ${displaySpeakerRole} @ ${cfg.speaker_lt_start_sec}s (${cfg.speaker_lt_duration_sec}s)` : 'Disabled'}
         </span>
-      </div>
+      </button>
+      <label class="toggle-inline">
+        <input type="checkbox" bind:checked={cfg.show_speaker_lower_third} on:change={persist} />
+        <span>Enabled</span>
+      </label>
     </div>
 
-    <!-- Right: Centered Info / Link Callout Banners (Official Blank PNG Template + Override) -->
-    <div class="fin-card">
-      <div class="card-head">
-        <h3>3. Centered Info / Link Callout Banners ({cfg.callouts.length})</h3>
-        <button type="button" class="btn-ai-sm" on:click={handleDetectCallouts} disabled={isDetectingCallouts}>
-          {#if isDetectingCallouts}
-            <span class="spinner"></span> Scanning...
-          {:else}
-            ✨ Auto-Detect Mentions (Gemini)
-          {/if}
-        </button>
-      </div>
-
-      <!-- Exact Official Blank Template Preview -->
-      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-      <div class="lt-preview-stage centered" on:click={() => (previewMode = 'callout')} title="Click to preview on 16:9 monitor above">
-        {#if activeCalloutCustomPngUrl}
-          <img src={activeCalloutCustomPngUrl} alt="Custom Callout Banner" class="custom-ov-img" />
-        {:else}
-          <svg viewBox="0 0 906 120" class="template-svg-preview callout-svg">
-            <image href={blankCalloutUrl} x="0" y="0" width="906" height="120" />
-            <text
-              x="453"
-              y="49"
-              text-anchor="middle"
-              font-family={calloutFf}
-              font-size={calloutFs}
-              font-weight={calloutMeta.weight}
-              font-style={calloutMeta.style}
-              fill="#0A0A0A"
-              letter-spacing="0.4"
-            >{displayCalloutText}</text>
-          </svg>
-        {/if}
-      </div>
-
-      <!-- Adjustable Typography: Callout Banner -->
-      <div class="typo-box">
-        <div class="typo-row">
-          <span class="typo-label">Banner Font</span>
-          <select
-            class="typo-font"
-            bind:value={cfg.callout_text_style.font_family}
-            on:change={() => { previewMode = 'callout'; persist(); }}
-          >
-            {#each availableFonts as f}<option value={f}>{f}</option>{/each}
-          </select>
-          <select
-            class="typo-style"
-            bind:value={cfg.callout_text_style.font_style}
-            on:change={() => { previewMode = 'callout'; persist(); }}
-          >
-            <option value="normal">Regular</option>
-            <option value="bold">Bold</option>
-            <option value="italic">Italic</option>
-            <option value="bold_italic">Bold Italic</option>
-          </select>
-          <input
-            type="number"
-            min="16"
-            max="52"
-            step="1"
-            class="typo-size"
-            bind:value={cfg.callout_text_style.font_size}
-            on:change={() => { previewMode = 'callout'; persist(); }}
-            title="Callout Banner font size (px)"
-          />
-          <span class="typo-unit">px</span>
-        </div>
-      </div>
-
-      <!-- Quick Add Callout Row -->
-      <div class="add-callout-row">
-        <input
-          type="text"
-          placeholder="e.g. godfirstgeneration.org/community"
-          bind:value={newCalloutText}
-          on:input={() => { activePreviewCalloutText = newCalloutText; activeCalloutCustomPngUrl = ''; previewMode = 'callout'; }}
-          class="co-text-input"
-        />
-        <input type="number" min="0" step="1" bind:value={newCalloutTime} title="Edited timeline seconds" class="co-num" />
-        <button
-          type="button"
-          class="btn-mini"
-          title="Copy current video player timestamp"
-          on:click={() => (newCalloutTime = Math.round(currentTime))}
-        >
-          ⏱ Playhead
-        </button>
-        <button type="button" class="btn-mini primary" on:click={handleAddCallout}>+ Add</button>
-      </div>
-
-      {#if cfg.callouts.length === 0}
-        <div class="empty-callouts">
-          Click <strong>✨ Auto-Detect Mentions</strong> to let Gemini spot website, community, devotional, or episode mentions — or add one manually above.
-        </div>
+    {#if openSections.lowerThird}
+    <!-- Exact Official Blank Template Preview -->
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+    <div class="lt-preview-stage" on:click={() => { previewMode = 'speaker_lt'; openSections = { ...openSections, preview: true }; }} title="Click to preview on 16:9 monitor above">
+      {#if customLtPreviewUrl}
+        <img src={customLtPreviewUrl} alt="Custom Speaker Lower Third" class="custom-ov-img" />
       {:else}
-        <div class="callout-list">
-          {#each cfg.callouts as co (co.id)}
-            <div class="callout-item" class:disabled={!co.enabled}>
-              <input type="checkbox" bind:checked={co.enabled} on:change={persist} />
-              <input
-                type="text"
-                bind:value={co.text}
-                on:focus={() => focusCalloutPreview(co)}
-                on:input={() => (activePreviewCalloutText = co.text)}
-                on:blur={persist}
-                class="co-item-text"
-              />
-              <input
-                type="number"
-                min="0"
-                step="1"
-                bind:value={co.time_sec}
-                on:change={persist}
-                class="co-num"
-                title="Edited time (sec)"
-              />
-              <input
-                type="number"
-                min="2"
-                max="15"
-                step="0.5"
-                bind:value={co.duration_sec}
-                on:change={persist}
-                class="co-num-sm"
-                title="Duration (sec)"
-              />
-              <button type="button" class="btn-icon" on:click={async () => { await focusCalloutPreview(co); await handleJumpToEditedTime(co.time_sec); }} title="Preview moment & frame">▶</button>
-              <button
-                type="button"
-                class="btn-icon"
-                class:override-active={Boolean(co.custom_png_path)}
-                on:click={() => pickCalloutPng(co.id)}
-                title={co.custom_png_path ? `Custom PNG: ${baseName(co.custom_png_path)}` : 'Optional custom PNG override'}
-              >🖼️</button>
-              {#if co.custom_png_path}
-                <button type="button" class="btn-icon" on:click={() => clearCalloutPng(co.id)} title="Revert to official GFG blank template">↺</button>
-              {/if}
-              <button type="button" class="btn-icon danger" on:click={() => handleDeleteCallout(co.id)} title="Remove callout">🗑</button>
-            </div>
-          {/each}
-        </div>
+        <svg viewBox="0 0 768 144" class="template-svg-preview">
+          <image href={blankSpeakerLtUrl} x="0" y="0" width="768" height="144" />
+          <text
+            x="176"
+            y="68"
+            font-family={speakerNameFf}
+            font-size={speakerNameFs}
+            font-weight={speakerNameMeta.weight}
+            font-style={speakerNameMeta.style}
+            fill="#0A0A0A"
+            letter-spacing="0.5"
+          >{displaySpeakerName}</text>
+          <text
+            x="176"
+            y="130"
+            font-family={speakerRoleFf}
+            font-size={speakerRoleFs}
+            font-weight={speakerRoleMeta.weight}
+            font-style={speakerRoleMeta.style}
+            fill="#FFFFFF"
+            letter-spacing="4.0"
+          >{displaySpeakerRole}</text>
+        </svg>
       {/if}
     </div>
+
+    <div class="form-2col">
+      <label class="field">
+        <span>Speaker Name</span>
+        <input
+          type="text"
+          placeholder="Joseph Mayaki"
+          bind:value={cfg.speaker_name}
+          on:focus={() => (previewMode = 'speaker_lt')}
+          on:blur={persist}
+        />
+      </label>
+      <label class="field">
+        <span>Role / Title</span>
+        <input
+          type="text"
+          placeholder="CONVENER"
+          bind:value={cfg.speaker_role}
+          on:focus={() => (previewMode = 'speaker_lt')}
+          on:blur={persist}
+        />
+      </label>
+      <label class="field">
+        <span>Appear at (sec into teaching)</span>
+        <input type="number" min="0" step="1" bind:value={cfg.speaker_lt_start_sec} on:change={persist} />
+      </label>
+      <label class="field">
+        <span>Hold Duration (sec)</span>
+        <input type="number" min="2" max="20" step="0.5" bind:value={cfg.speaker_lt_duration_sec} on:change={persist} />
+      </label>
+    </div>
+
+    <!-- Adjustable Typography: Name & Role -->
+    <div class="typo-box">
+      <div class="typo-row">
+        <span class="typo-label">Name Font</span>
+        <select
+          class="typo-font"
+          bind:value={cfg.speaker_name_style.font_family}
+          on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+        >
+          {#each availableFonts as f}<option value={f}>{f}</option>{/each}
+        </select>
+        <select
+          class="typo-style"
+          bind:value={cfg.speaker_name_style.font_style}
+          on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+        >
+          <option value="normal">Regular</option>
+          <option value="bold">Bold</option>
+          <option value="italic">Italic</option>
+          <option value="bold_italic">Bold Italic</option>
+        </select>
+        <input
+          type="number"
+          min="18"
+          max="56"
+          step="1"
+          class="typo-size"
+          bind:value={cfg.speaker_name_style.font_size}
+          on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+          title="Speaker Name font size (px)"
+        />
+        <span class="typo-unit">px</span>
+      </div>
+
+      <div class="typo-row">
+        <span class="typo-label">Role Font</span>
+        <select
+          class="typo-font"
+          bind:value={cfg.speaker_role_style.font_family}
+          on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+        >
+          {#each availableFonts as f}<option value={f}>{f}</option>{/each}
+        </select>
+        <select
+          class="typo-style"
+          bind:value={cfg.speaker_role_style.font_style}
+          on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+        >
+          <option value="normal">Regular</option>
+          <option value="bold">Bold</option>
+          <option value="italic">Italic</option>
+          <option value="bold_italic">Bold Italic</option>
+        </select>
+        <input
+          type="number"
+          min="11"
+          max="28"
+          step="1"
+          class="typo-size"
+          bind:value={cfg.speaker_role_style.font_size}
+          on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+          title="Role font size (px)"
+        />
+        <span class="typo-unit">px</span>
+      </div>
+    </div>
+
+    <div class="custom-png-row">
+      <button type="button" class="btn-mini" on:click={() => pickAsset('speaker_lt')}>🖼️ Custom PNG Override</button>
+      {#if cfg.custom_speaker_lt_png}
+        <button type="button" class="btn-clear" on:click={async () => { cfg.custom_speaker_lt_png = null; await persist(); await refreshPreviews(); }}>Use Official GFG Template</button>
+      {/if}
+      <span class="font-mono mini-path">
+        {effectiveSpeakerLtPng ? `Override: ${baseName(effectiveSpeakerLtPng)}` : 'Official GFG blank template'}
+      </span>
+    </div>
+    {/if}
   </div>
 
-  <!-- 3. MASTER EXPORT & YOUTUBE PUBLISHING KIT -->
-  <div class="fin-card master-card">
-    <div class="card-head">
-      <h3>4. Master Export &amp; YouTube Publishing Kit</h3>
-      <button type="button" class="btn-ai-sm" on:click={handleGenerateKit} disabled={isGeneratingKit}>
-        {#if isGeneratingKit}
-          <span class="spinner"></span> Writing SEO Kit...
+  <!-- 3. CENTERED INFO / LINK CALLOUT BANNERS (COLLAPSIBLE) -->
+  <div class="fin-card" class:is-collapsed={!openSections.callouts}>
+    <div class="card-head acc-head">
+      <button
+        type="button"
+        class="acc-toggle"
+        on:click={() => toggleSection('callouts')}
+        aria-expanded={openSections.callouts}
+      >
+        <span class="acc-chev">{openSections.callouts ? '▾' : '▸'}</span>
+        <h3>3. Centered Info / Link Callout Banners</h3>
+        <span class="acc-summary font-mono">
+          {activeCalloutCount} active / {cfg.callouts.length} total
+        </span>
+      </button>
+      <button type="button" class="btn-ai-sm" on:click={async () => { openSections = { ...openSections, callouts: true }; await handleDetectCallouts(); }} disabled={isDetectingCallouts}>
+        {#if isDetectingCallouts}
+          <span class="spinner"></span> Scanning...
         {:else}
-          ✨ Generate YouTube Title, Description &amp; Tags (Gemini)
+          ✨ Auto-Detect Mentions
         {/if}
       </button>
     </div>
 
+    {#if openSections.callouts}
+    <!-- Exact Official Blank Template Preview -->
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+    <div class="lt-preview-stage centered" on:click={() => { previewMode = 'callout'; openSections = { ...openSections, preview: true }; }} title="Click to preview on 16:9 monitor above">
+      {#if activeCalloutCustomPngUrl}
+        <img src={activeCalloutCustomPngUrl} alt="Custom Callout Banner" class="custom-ov-img" />
+      {:else}
+        <svg viewBox="0 0 906 120" class="template-svg-preview callout-svg">
+          <image href={blankCalloutUrl} x="0" y="0" width="906" height="120" />
+          <text
+            x="453"
+            y="49"
+            text-anchor="middle"
+            font-family={calloutFf}
+            font-size={calloutFs}
+            font-weight={calloutMeta.weight}
+            font-style={calloutMeta.style}
+            fill="#0A0A0A"
+            letter-spacing="0.4"
+          >{displayCalloutText}</text>
+        </svg>
+      {/if}
+    </div>
+
+    <!-- Adjustable Typography: Callout Banner -->
+    <div class="typo-box">
+      <div class="typo-row">
+        <span class="typo-label">Banner Font</span>
+        <select
+          class="typo-font"
+          bind:value={cfg.callout_text_style.font_family}
+          on:change={() => { previewMode = 'callout'; persist(); }}
+        >
+          {#each availableFonts as f}<option value={f}>{f}</option>{/each}
+        </select>
+        <select
+          class="typo-style"
+          bind:value={cfg.callout_text_style.font_style}
+          on:change={() => { previewMode = 'callout'; persist(); }}
+        >
+          <option value="normal">Regular</option>
+          <option value="bold">Bold</option>
+          <option value="italic">Italic</option>
+          <option value="bold_italic">Bold Italic</option>
+        </select>
+        <input
+          type="number"
+          min="16"
+          max="52"
+          step="1"
+          class="typo-size"
+          bind:value={cfg.callout_text_style.font_size}
+          on:change={() => { previewMode = 'callout'; persist(); }}
+          title="Callout Banner font size (px)"
+        />
+        <span class="typo-unit">px</span>
+      </div>
+    </div>
+
+    <!-- Quick Add Callout Row -->
+    <div class="add-callout-row">
+      <input
+        type="text"
+        placeholder="e.g. godfirstgeneration.org/community"
+        bind:value={newCalloutText}
+        on:input={() => { activePreviewCalloutText = newCalloutText; activeCalloutCustomPngUrl = ''; previewMode = 'callout'; }}
+        class="co-text-input"
+      />
+      <input type="number" min="0" step="1" bind:value={newCalloutTime} title="Edited timeline seconds" class="co-num" />
+      <button
+        type="button"
+        class="btn-mini"
+        title="Copy current video player timestamp"
+        on:click={() => (newCalloutTime = Math.round(currentTime))}
+      >
+        ⏱ Playhead
+      </button>
+      <button type="button" class="btn-mini primary" on:click={handleAddCallout}>+ Add</button>
+    </div>
+
+    {#if cfg.callouts.length === 0}
+      <div class="empty-callouts">
+        Click <strong>✨ Auto-Detect Mentions</strong> to let Gemini spot website, community, devotional, or episode mentions — or add one manually above.
+      </div>
+    {:else}
+      <div class="callout-list">
+        {#each cfg.callouts as co (co.id)}
+          <div class="callout-item" class:disabled={!co.enabled}>
+            <input type="checkbox" bind:checked={co.enabled} on:change={persist} />
+            <input
+              type="text"
+              bind:value={co.text}
+              on:focus={() => focusCalloutPreview(co)}
+              on:input={() => (activePreviewCalloutText = co.text)}
+              on:blur={persist}
+              class="co-item-text"
+            />
+            <input
+              type="number"
+              min="0"
+              step="1"
+              bind:value={co.time_sec}
+              on:change={persist}
+              class="co-num"
+              title="Edited time (sec)"
+            />
+            <input
+              type="number"
+              min="2"
+              max="15"
+              step="0.5"
+              bind:value={co.duration_sec}
+              on:change={persist}
+              class="co-num-sm"
+              title="Duration (sec)"
+            />
+            <button type="button" class="btn-icon" on:click={async () => { await focusCalloutPreview(co); await handleJumpToEditedTime(co.time_sec); }} title="Preview moment in video player">▶</button>
+            <button
+              type="button"
+              class="btn-icon"
+              class:override-active={Boolean(co.custom_png_path)}
+              on:click={() => pickCalloutPng(co.id)}
+              title={co.custom_png_path ? `Custom PNG: ${baseName(co.custom_png_path)}` : 'Optional custom PNG override'}
+            >🖼️</button>
+            {#if co.custom_png_path}
+              <button type="button" class="btn-icon" on:click={() => clearCalloutPng(co.id)} title="Revert to official GFG blank template">↺</button>
+            {/if}
+            <button type="button" class="btn-icon danger" on:click={() => handleDeleteCallout(co.id)} title="Remove callout">🗑</button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    {/if}
+  </div>
+
+  <!-- 4. MASTER EXPORT & YOUTUBE PUBLISHING KIT (COLLAPSIBLE) -->
+  <div class="fin-card master-card" class:is-collapsed={!openSections.master}>
+    <div class="card-head acc-head">
+      <button
+        type="button"
+        class="acc-toggle"
+        on:click={() => toggleSection('master')}
+        aria-expanded={openSections.master}
+      >
+        <span class="acc-chev">{openSections.master ? '▾' : '▸'}</span>
+        <h3>4. Master Export &amp; YouTube Publishing Kit</h3>
+        <span class="acc-summary font-mono">
+          {quality === 'youtube_1440p' ? '1440p VP9' : quality === 'youtube_1080p' ? '1080p HD' : '720p Draft'} • {cfg.youtube_title ? 'SEO Kit ✓' : 'SEO Pending'}
+        </span>
+      </button>
+      <button type="button" class="btn-ai-sm" on:click={async () => { openSections = { ...openSections, master: true }; await handleGenerateKit(); }} disabled={isGeneratingKit}>
+        {#if isGeneratingKit}
+          <span class="spinner"></span> Writing SEO Kit...
+        {:else}
+          ✨ Generate YouTube Kit
+        {/if}
+      </button>
+    </div>
+
+    {#if openSections.master}
     <!-- Master Render Bar -->
     <div class="master-render-bar">
       <div class="master-opts">
@@ -1125,7 +1221,7 @@
         </div>
         <input
           type="text"
-          placeholder={episodeTitle || 'Click "Generate YouTube Title, Description & Tags" above'}
+          placeholder={episodeTitle || 'Click "Generate YouTube Kit" above'}
           bind:value={cfg.youtube_title}
           on:blur={persist}
         />
@@ -1161,6 +1257,7 @@
         />
       </div>
     </div>
+    {/if}
   </div>
 </section>
 
@@ -1168,29 +1265,36 @@
   .finishing-studio {
     display: flex;
     flex-direction: column;
-    gap: 1.1rem;
+    gap: 0.75rem;
   }
 
   .fin-header {
     display: flex;
     justify-content: space-between;
-    align-items: flex-start;
-    gap: 1rem;
-    padding: 1rem 1.25rem;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    padding: 0.75rem 1rem;
     background: var(--bg-panel);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
   }
 
+  .fin-header-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
   .fin-header h2 {
     margin: 0;
-    font-size: 1.05rem;
+    font-size: 0.98rem;
     font-weight: 700;
   }
 
   .sub-hint {
-    margin: 0.25rem 0 0 0;
-    font-size: 0.8rem;
+    margin: 0.2rem 0 0 0;
+    font-size: 0.76rem;
     color: var(--text-secondary);
   }
 
@@ -1220,10 +1324,15 @@
     background: var(--bg-panel);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
-    padding: 1rem 1.2rem;
+    padding: 0.85rem 1.05rem;
     display: flex;
     flex-direction: column;
-    gap: 0.9rem;
+    gap: 0.85rem;
+  }
+
+  .fin-card.is-collapsed {
+    padding: 0.58rem 1.05rem;
+    gap: 0;
   }
 
   .card-head {
@@ -1234,17 +1343,50 @@
     gap: 0.6rem;
   }
 
-  .card-head h3 {
-    margin: 0;
-    font-size: 0.92rem;
-    font-weight: 700;
-    color: var(--text-primary);
+  .acc-head {
+    width: 100%;
   }
 
-  .preview-title-col {
-    display: flex;
-    flex-direction: column;
-    gap: 0.18rem;
+  .acc-toggle {
+    flex: 1;
+    min-width: 240px;
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+    background: transparent;
+    border: none;
+    padding: 0.1rem 0;
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .acc-toggle:hover h3 {
+    color: #86efac;
+  }
+
+  .acc-chev {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+    width: 12px;
+    display: inline-block;
+  }
+
+  .acc-summary {
+    font-size: 0.71rem;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 0.12rem 0.5rem;
+    border-radius: 999px;
+  }
+
+  .card-head h3 {
+    margin: 0;
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--text-primary);
   }
 
   .preview-actions-row {
@@ -1537,18 +1679,6 @@
   .vol-slider input {
     width: 90px;
     accent-color: #22c55e;
-  }
-
-  .overlays-grid {
-    display: grid;
-    grid-template-columns: 1fr 1.25fr;
-    gap: 1rem;
-  }
-
-  @media (max-width: 960px) {
-    .overlays-grid {
-      grid-template-columns: 1fr;
-    }
   }
 
   .lt-preview-stage {

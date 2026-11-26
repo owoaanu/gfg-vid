@@ -12,7 +12,9 @@ use crate::assets::{
 use crate::audio::AudioAnalyzer;
 use crate::gemini::{call_gemini_json, DEFAULT_GEMINI_MODEL};
 use crate::media::apply_no_window;
-use crate::models::{CropRect, CutSegment, ShortClip, TextStyleConfig, TimedWord};
+use crate::models::{
+    CropRect, CutSegment, ShortCaptionCue, ShortClip, ShortSegment, TextStyleConfig, TimedWord,
+};
 use crate::render::escape_ffmpeg_filter_path;
 use crate::timeline::{format_ass, format_srt, map_source_time_to_timeline};
 use crate::vtt::{generate_editorial_transcript_text, parse_timestamp_to_seconds, NormalizedCue};
@@ -198,6 +200,136 @@ pub fn resolve_short_source_window(
     } else {
         None
     }
+}
+
+/// Resolves ALL `[source_start, source_end]` windows for a ShortClip (1 window for a continuous
+/// clip, or 2-3 windows for a multi-segment stitched Short), preferring persisted source anchors.
+pub fn resolve_short_source_windows(
+    clip: &ShortClip,
+    main_keeps: &[(f64, f64)],
+) -> Vec<(f64, f64)> {
+    if !clip.segments.is_empty() {
+        let mut wins = Vec::new();
+        for seg in &clip.segments {
+            if let (Some(s), Some(e)) = (seg.source_start_sec, seg.source_end_sec) {
+                if e > s + 0.1 {
+                    wins.push((s, e));
+                    continue;
+                }
+            }
+            if let (Some(s), Some(e)) = (
+                map_edited_time_to_source(seg.start_sec, main_keeps),
+                map_edited_time_to_source(seg.end_sec, main_keeps),
+            ) {
+                if e > s + 0.1 {
+                    wins.push((s, e));
+                }
+            }
+        }
+        if !wins.is_empty() {
+            return wins;
+        }
+    }
+    resolve_short_source_window(clip, main_keeps)
+        .map(|w| vec![w])
+        .unwrap_or_default()
+}
+
+/// Builds the exact grouped caption lines (`ShortCaptionCue`) for a Short clip so the user can
+/// proofread & edit misheard words before rendering. Returns `clip.custom_captions` if already edited.
+#[allow(clippy::too_many_arguments)]
+pub fn build_short_captions_preview(
+    clip: &ShortClip,
+    main_keeps: &[(f64, f64)],
+    approved_cuts: &[CutSegment],
+    raw_cues: &[NormalizedCue],
+    source_words: Option<&[TimedWord]>,
+    main_padding_sec: f64,
+    tight_pacing: bool,
+) -> Vec<ShortCaptionCue> {
+    if let Some(ref custom) = clip.custom_captions {
+        if !custom.is_empty() {
+            return custom.clone();
+        }
+    }
+
+    let windows = resolve_short_source_windows(clip, main_keeps);
+    if windows.is_empty() {
+        return Vec::new();
+    }
+
+    let mut all_subranges = Vec::new();
+    for (ws, we) in windows {
+        let (sub, _) = compute_short_subranges(
+            approved_cuts,
+            &[],
+            ws,
+            we,
+            main_padding_sec,
+            tight_pacing,
+        );
+        all_subranges.extend(sub);
+    }
+
+    let words = extract_words_for_source_subranges(source_words, raw_cues, &all_subranges);
+    let grouped = group_words_to_cues(&words, 14);
+    grouped
+        .into_iter()
+        .map(|c| ShortCaptionCue {
+            start_sec: c.start_sec,
+            end_sec: c.end_sec,
+            text: c.text,
+        })
+        .collect()
+}
+
+/// Maps user-proofread `ShortCaptionCue` lines back into `TimedWord`s for Active-Word Highlighting,
+/// keeping exact Groq Whisper word timestamps whenever a line's word count still matches the auto
+/// words in that time window, and smoothly redistributing timing when words were added/removed.
+pub fn build_words_from_custom_captions(
+    custom_cues: &[ShortCaptionCue],
+    auto_words: &[TimedWord],
+) -> Vec<TimedWord> {
+    let mut out = Vec::new();
+    for cue in custom_cues {
+        let edited_words: Vec<&str> = cue.text.split_whitespace().collect();
+        if edited_words.is_empty() {
+            continue;
+        }
+        let matching_auto: Vec<&TimedWord> = auto_words
+            .iter()
+            .filter(|w| {
+                let mid = (w.start_sec + w.end_sec) * 0.5;
+                mid >= cue.start_sec - 0.05 && mid <= cue.end_sec + 0.05
+            })
+            .collect();
+
+        if matching_auto.len() == edited_words.len() {
+            for (ew, aw) in edited_words.iter().zip(matching_auto.iter()) {
+                out.push(TimedWord {
+                    word: (*ew).to_string(),
+                    start_sec: aw.start_sec,
+                    end_sec: aw.end_sec,
+                });
+            }
+        } else {
+            let total_chars: usize = edited_words.iter().map(|w| w.chars().count().max(1)).sum();
+            let dur = (cue.end_sec - cue.start_sec).max(0.1);
+            let mut cursor = cue.start_sec;
+            for ew in edited_words {
+                let weight = ew.chars().count().max(1) as f64 / total_chars.max(1) as f64;
+                let w_dur = (dur * weight).max(0.03);
+                let next = (cursor + w_dur).min(cue.end_sec);
+                out.push(TimedWord {
+                    word: ew.to_string(),
+                    start_sec: (cursor * 1000.0).round() / 1000.0,
+                    end_sec: (next.max(cursor + 0.02) * 1000.0).round() / 1000.0,
+                });
+                cursor = next;
+            }
+        }
+    }
+    out
 }
 
 /// Computes the exact surviving source-media keep sub-ranges inside `[src_start, src_end]`,
@@ -653,16 +785,32 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
 }
 
 #[derive(Debug, Deserialize)]
+struct GeminiShortSegmentItem {
+    start: String,
+    end: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GeminiShortItem {
     title: String,
     #[serde(default)]
     hook: String,
     #[serde(default)]
     reason: String,
+    #[serde(default)]
+    narrative_arc: String,
+    #[serde(default)]
+    action_point: String,
+    #[serde(default)]
+    editing_tips: String,
     #[serde(default = "default_score")]
     score: u8,
+    #[serde(default)]
     start: String,
+    #[serde(default)]
     end: String,
+    #[serde(default)]
+    segments: Vec<GeminiShortSegmentItem>,
 }
 
 fn default_score() -> u8 {
@@ -675,14 +823,66 @@ struct GeminiShortsResponse {
     shorts: Vec<GeminiShortItem>,
 }
 
-/// Uses Gemini (free AI Studio tier) to identify 3-8 standalone short-form clips (30-75s)
-/// from the CLEANED, post-cut transcript.
+/// Snaps a Gemini-selected start/end time to the nearest transcript cue boundary (within 1.5s)
+/// so short-form clips never clip mid-word or mid-clause.
+pub fn snap_to_cue_bounds(
+    raw_start: f64,
+    raw_end: f64,
+    cues: &[NormalizedCue],
+    max_sec: f64,
+) -> (f64, f64) {
+    let mut s = raw_start.clamp(0.0, max_sec);
+    let mut e = raw_end.clamp(s, max_sec);
+    if cues.is_empty() {
+        return (s, e);
+    }
+
+    if let Some(best_s) = cues
+        .iter()
+        .filter(|c| (c.start_sec - s).abs() <= 1.5 || (c.start_sec <= s && c.end_sec >= s))
+        .min_by(|a, b| {
+            (a.start_sec - s)
+                .abs()
+                .partial_cmp(&(b.start_sec - s).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    {
+        s = best_s.start_sec;
+    }
+
+    if let Some(best_e) = cues
+        .iter()
+        .filter(|c| (c.end_sec - e).abs() <= 1.5 || (c.start_sec <= e && c.end_sec >= e))
+        .min_by(|a, b| {
+            (a.end_sec - e)
+                .abs()
+                .partial_cmp(&(b.end_sec - e).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    {
+        if best_e.end_sec > s + 2.0 {
+            e = best_e.end_sec;
+        }
+    }
+
+    (
+        (s.clamp(0.0, max_sec) * 1000.0).round() / 1000.0,
+        (e.clamp(s, max_sec) * 1000.0).round() / 1000.0,
+    )
+}
+
+/// Uses Gemini (free AI Studio tier) with GFG's faith-based youth/young-adult editorial guide
+/// (`webinar-flow` rubric) to identify 3–8 high-impact short-form clips (single or 2–3 segment
+/// stitches, max 90s) directly from the CLEANED, post-cut transcript with exact timestamps.
+#[allow(clippy::too_many_arguments)]
 pub async fn detect_shorts_with_gemini(
     api_key: &str,
     model_name: Option<&str>,
     retimed_cues: &[NormalizedCue],
     episode_title: &str,
     target_count: usize,
+    big_idea: Option<&str>,
+    action_focus: Option<&str>,
 ) -> Result<Vec<ShortClip>> {
     if api_key.trim().is_empty() {
         return Err(anyhow!(
@@ -707,30 +907,52 @@ pub async fn detect_shorts_with_gemini(
     let count = target_count.clamp(1, 10);
     let formatted_transcript = generate_editorial_transcript_text(retimed_cues, false);
 
+    let big_idea_ctx = big_idea
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Validated Episode Big Idea: {s}\n"))
+        .unwrap_or_default();
+    let focus_ctx = action_focus
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Preferred Audience Action Focus: {s}\n"))
+        .unwrap_or_default();
+
     let prompt = format!(
-        r#"You are an expert short-form video producer (YouTube Shorts, Instagram Reels, TikTok) specializing in webinars, talks, and podcasts.
+        r#"You are an expert AI Media Strategist, Video Editor, and Faith-Based Content Producer for God-First Generation (GFG).
+Your target audience consists of teenagers, university students, and young adults.
+Tone: challenging, authoritative yet accessible, engaging, and biblically grounded. Avoid corporate jargon or dry academic prose.
 
-Below is the CLEANED, POST-CUT transcript of "{episode_title}". All dead air and technical glitches have already been removed.
+Below is the CLEANED, POST-CUT transcript of "{episode_title}". All dead air, intro greetings, and technical glitches have already been removed.
+{big_idea_ctx}{focus_ctx}
+Your task: Identify the top {count} highly distinct, spiritually transformative short-form video recommendations optimized for TikTok, Instagram Reels, and YouTube Shorts.
 
-Your task: Identify the top {count} standalone, high-impact short-form clips from this cleaned transcript.
-
-Strict Requirements:
-1. Each clip MUST be between 25 seconds and 75 seconds long.
-2. Each clip MUST start cleanly at the beginning of a compelling hook or thought and end cleanly on a complete sentence / punchline (never cut mid-sentence).
-3. Clips should NOT overlap each other.
-4. Use exact timecodes (`HH:MM:SS.mmm` or `MM:SS`) strictly from the transcript provided below.
-5. Score each clip from 1 to 100 based on hook strength, standalone clarity, and emotional/practical value.
+Strict Extraction Criteria:
+1. DURATION: Total combined duration of each recommendation MUST be between 20 seconds and 90 seconds (never exceed 90s).
+2. SINGLE OR MULTI-SEGMENT STITCH: You may recommend a single continuous timestamp range OR stitch 2–3 distinct non-contiguous segments across the transcript (`segments` array) when combining them drives home one sharp, complete argument cleanly.
+3. 3-BEAT STRUCTURE: Every clip MUST have:
+   - Hook: exact verbatim opening quote from the first 2–5 seconds that disrupts scrolling.
+   - Narrative Arc: explains what happens in the clip, why it resonates with young adults, and how it contrasts a toxic secular mindset with biblical reality (weaving in the speaker's own illustrations, acronyms, or parables).
+   - Audience Action Point: 1 highly practical, low-barrier internal spiritual or real-world social action point tailored to this clip.
+4. CLEAN BOUNDARIES: Start cleanly at the beginning of a sentence/hook and end cleanly on a complete punchline (never mid-sentence). Do NOT overlap clips.
+5. EXACT TIMECODES: Use exact `HH:MM:SS.mmm` timestamps strictly from the transcript below.
 
 Return STRICT JSON matching this schema:
 {{
   "shorts": [
     {{
-      "title": "Short punchy title (max 60 chars)",
-      "hook": "Exact opening sentence or key quote",
-      "reason": "Why this clip works well standalone on social media",
-      "score": 92,
+      "title": "Catchy, high-click title (max 65 chars)",
+      "hook": "Exact verbatim opening quote from the transcript",
+      "narrative_arc": "Concise paragraph contrasting the secular mindset with biblical reality and why it hits home for young adults",
+      "action_point": "1 practical, low-barrier internal or social action point for this clip",
+      "editing_tips": "Specific kinetic text, emphasis, or pacing tip",
+      "reason": "1-sentence summary of why this clip performs well standalone",
+      "score": 94,
       "start": "00:04:12.000",
-      "end": "00:05:02.500"
+      "end": "00:05:08.500",
+      "segments": [
+        {{ "start": "00:04:12.000", "end": "00:05:08.500" }}
+      ]
     }}
   ]
 }}
@@ -745,29 +967,85 @@ Cleaned Post-Cut Transcript:
 
     let mut shorts = Vec::new();
     for item in parsed.shorts {
-        if let (Ok(raw_s), Ok(raw_e)) = (
-            parse_timestamp_to_seconds(&item.start),
-            parse_timestamp_to_seconds(&item.end),
-        ) {
-            let start_sec = raw_s.clamp(0.0, max_edited_sec);
-            let end_sec = raw_e.clamp(start_sec, max_edited_sec);
-            let dur = ((end_sec - start_sec) * 1000.0).round() / 1000.0;
-            if dur >= 5.0 {
-                shorts.push(ShortClip {
-                    id: shorts.len() + 1,
-                    title: item.title.trim().to_string(),
-                    hook: item.hook.trim().to_string(),
-                    reason: item.reason.trim().to_string(),
-                    score: item.score.min(100),
-                    start_sec: (start_sec * 1000.0).round() / 1000.0,
-                    end_sec: (end_sec * 1000.0).round() / 1000.0,
-                    duration_sec: dur,
-                    source_start_sec: None,
-                    source_end_sec: None,
-                    selected: true,
-                });
+        let mut parsed_segs: Vec<ShortSegment> = Vec::new();
+        for seg in &item.segments {
+            if let (Ok(rs), Ok(re)) = (
+                parse_timestamp_to_seconds(&seg.start),
+                parse_timestamp_to_seconds(&seg.end),
+            ) {
+                let (s, e) = snap_to_cue_bounds(rs, re, retimed_cues, max_edited_sec);
+                if e - s >= 3.0 {
+                    parsed_segs.push(ShortSegment {
+                        start_sec: s,
+                        end_sec: e,
+                        source_start_sec: None,
+                        source_end_sec: None,
+                    });
+                }
             }
         }
+
+        // Fall back to top-level start/end if segments was omitted or invalid
+        if parsed_segs.is_empty() {
+            if let (Ok(rs), Ok(re)) = (
+                parse_timestamp_to_seconds(&item.start),
+                parse_timestamp_to_seconds(&item.end),
+            ) {
+                let (s, e) = snap_to_cue_bounds(rs, re, retimed_cues, max_edited_sec);
+                if e - s >= 5.0 {
+                    parsed_segs.push(ShortSegment {
+                        start_sec: s,
+                        end_sec: e,
+                        source_start_sec: None,
+                        source_end_sec: None,
+                    });
+                }
+            }
+        }
+
+        if parsed_segs.is_empty() {
+            continue;
+        }
+
+        let total_dur: f64 = parsed_segs
+            .iter()
+            .map(|sg| (sg.end_sec - sg.start_sec).max(0.0))
+            .sum();
+        if total_dur < 5.0 {
+            continue;
+        }
+
+        let first_s = parsed_segs.first().map(|sg| sg.start_sec).unwrap_or(0.0);
+        let last_e = parsed_segs.last().map(|sg| sg.end_sec).unwrap_or(first_s);
+        let segments_field = if parsed_segs.len() > 1 {
+            parsed_segs
+        } else {
+            Vec::new()
+        };
+        let reason_txt = if !item.reason.trim().is_empty() {
+            item.reason.trim().to_string()
+        } else {
+            item.narrative_arc.trim().to_string()
+        };
+
+        shorts.push(ShortClip {
+            id: shorts.len() + 1,
+            title: item.title.trim().to_string(),
+            hook: item.hook.trim().to_string(),
+            reason: reason_txt,
+            narrative_arc: item.narrative_arc.trim().to_string(),
+            action_point: item.action_point.trim().to_string(),
+            editing_tips: item.editing_tips.trim().to_string(),
+            score: item.score.min(100),
+            start_sec: first_s,
+            end_sec: last_e,
+            duration_sec: (total_dur * 1000.0).round() / 1000.0,
+            source_start_sec: None,
+            source_end_sec: None,
+            segments: segments_field,
+            custom_captions: None,
+            selected: true,
+        });
     }
 
     shorts.sort_by(|a, b| b.score.cmp(&a.score));
@@ -981,36 +1259,43 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
         return Err(anyhow!("Source media not found: {:?}", src));
     }
 
-    // 1. Resolve true source-video window (using drift-proof anchors when available)
-    let (src_start, src_end) = resolve_short_source_window(clip, main_keeps).ok_or_else(|| {
-        anyhow!(
+    // 1. Resolve true source-video windows (1 for continuous clip, or 2-3 for a stitched Short)
+    let windows = resolve_short_source_windows(clip, main_keeps);
+    if windows.is_empty() {
+        return Err(anyhow!(
             "Short #{} ({:.1}s–{:.1}s) could not be mapped onto source media.",
             clip.id,
             clip.start_sec,
             clip.end_sec
-        )
-    })?;
+        ));
+    }
 
-    // 2. Optional fast audio-only silence pass (`>= 0.60s`) scoped strictly to this Short's window
-    let extra_silences = if config.tight_pacing {
-        let audio = AudioAnalyzer::new(ffmpeg_bin);
-        audio
-            .detect_acoustic_silences_in_window(src, src_start, src_end, 0.60, -32.0)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    // 2. Inherit ALL approved main-video cuts + optional fast Short-mode silence pass (`>= 0.60s`) per window
+    let audio = AudioAnalyzer::new(ffmpeg_bin);
+    let mut subranges: Vec<(f64, f64)> = Vec::new();
+    let mut cuts_removed: usize = 0;
 
-    // 3. Inherit ALL approved main-video cuts + Short tight silences with non-cancelling padding
-    let (subranges, cuts_removed) = compute_short_subranges(
-        approved_cuts,
-        &extra_silences,
-        src_start,
-        src_end,
-        config.main_padding_sec,
-        config.tight_pacing,
-    );
+    for (src_start, src_end) in windows {
+        let extra_silences = if config.tight_pacing {
+            audio
+                .detect_acoustic_silences_in_window(src, src_start, src_end, 0.60, -32.0)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (seg_subranges, seg_cuts) = compute_short_subranges(
+            approved_cuts,
+            &extra_silences,
+            src_start,
+            src_end,
+            config.main_padding_sec,
+            config.tight_pacing,
+        );
+        subranges.extend(seg_subranges);
+        cuts_removed += seg_cuts;
+    }
+
     if subranges.is_empty() {
         return Err(anyhow!(
             "Short #{} ({:.1}s–{:.1}s) produced no valid keep segments after cuts.",
@@ -1037,9 +1322,33 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
         None
     };
 
-    // 4. Filter words strictly through surviving `subranges` so cut-out words NEVER leak into captions
-    let clip_words = extract_words_for_source_subranges(source_words, raw_cues, &subranges);
-    let clean_cues = group_words_to_cues(&clip_words, 14);
+    // 4. Filter words strictly through surviving `subranges` (and apply user-proofread custom_captions if provided!)
+    let auto_words = extract_words_for_source_subranges(source_words, raw_cues, &subranges);
+    let (clean_cues, clip_words) = if let Some(ref custom) = clip.custom_captions {
+        if !custom.is_empty() {
+            let cues: Vec<NormalizedCue> = custom
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.text.trim().is_empty())
+                .map(|(i, c)| NormalizedCue {
+                    index: i + 1,
+                    start_sec: c.start_sec.max(0.0),
+                    end_sec: c.end_sec.max(c.start_sec + 0.05),
+                    duration_sec: ((c.end_sec - c.start_sec).max(0.05) * 1000.0).round() / 1000.0,
+                    speaker: String::new(),
+                    text: c.text.trim().to_string(),
+                })
+                .collect();
+            let words = build_words_from_custom_captions(custom, &auto_words);
+            (cues, words)
+        } else {
+            let cues = group_words_to_cues(&auto_words, 14);
+            (cues, auto_words)
+        }
+    } else {
+        let cues = group_words_to_cues(&auto_words, 14);
+        (cues, auto_words)
+    };
 
     let mut srt_out_path: Option<String> = None;
     let mut ass_file_path: Option<PathBuf> = None;
@@ -1268,18 +1577,82 @@ mod tests {
             title: "Anchored".into(),
             hook: "".into(),
             reason: "".into(),
+            narrative_arc: "".into(),
+            action_point: "".into(),
+            editing_tips: "".into(),
             score: 90,
             start_sec: 10.0,
             end_sec: 50.0,
             duration_sec: 40.0,
             source_start_sec: Some(120.0),
             source_end_sec: Some(165.0),
+            segments: Vec::new(),
+            custom_captions: None,
             selected: true,
         };
         // Even if main_keeps shifted drastically after cutting 60s of intro, source anchor wins!
         let shifted_keeps = vec![(60.0, 200.0)];
         let win = resolve_short_source_window(&clip, &shifted_keeps);
         assert_eq!(win, Some((120.0, 165.0)));
+    }
+
+    #[test]
+    fn test_multi_segment_stitch_and_proofread_captions() {
+        let clip = ShortClip {
+            id: 2,
+            title: "Stitched Truth".into(),
+            hook: "Stop confusing chemistry with covenant.".into(),
+            reason: "".into(),
+            narrative_arc: "Contrasts fleeting attraction with biblical covenant".into(),
+            action_point: "Write down 3 character traits before your next date".into(),
+            editing_tips: "".into(),
+            score: 95,
+            start_sec: 10.0,
+            end_sec: 80.0,
+            duration_sec: 40.0,
+            source_start_sec: Some(10.0),
+            source_end_sec: Some(80.0),
+            segments: vec![
+                ShortSegment {
+                    start_sec: 10.0,
+                    end_sec: 30.0,
+                    source_start_sec: Some(10.0),
+                    source_end_sec: Some(30.0),
+                },
+                ShortSegment {
+                    start_sec: 60.0,
+                    end_sec: 80.0,
+                    source_start_sec: Some(60.0),
+                    source_end_sec: Some(80.0),
+                },
+            ],
+            custom_captions: Some(vec![ShortCaptionCue {
+                start_sec: 0.0,
+                end_sec: 3.5,
+                text: "Joseph Mayaki teaches covenant over chemistry.".into(),
+            }]),
+            selected: true,
+        };
+        let keeps = vec![(0.0, 100.0)];
+        let windows = resolve_short_source_windows(&clip, &keeps);
+        assert_eq!(windows, vec![(10.0, 30.0), (60.0, 80.0)]);
+
+        let preview = build_short_captions_preview(&clip, &keeps, &[], &[], None, 0.25, true);
+        assert_eq!(preview.len(), 1);
+        assert!(preview[0].text.contains("Joseph Mayaki"));
+
+        let auto_words = vec![
+            TimedWord { word: "Joseph".into(), start_sec: 0.1, end_sec: 0.5 },
+            TimedWord { word: "Mayaki".into(), start_sec: 0.5, end_sec: 1.0 },
+            TimedWord { word: "teaches".into(), start_sec: 1.0, end_sec: 1.6 },
+            TimedWord { word: "covenant".into(), start_sec: 1.6, end_sec: 2.2 },
+            TimedWord { word: "over".into(), start_sec: 2.2, end_sec: 2.6 },
+            TimedWord { word: "chemistry.".into(), start_sec: 2.6, end_sec: 3.4 },
+        ];
+        let mapped = build_words_from_custom_captions(&preview, &auto_words);
+        assert_eq!(mapped.len(), 6);
+        assert_eq!(mapped[1].word, "Mayaki");
+        assert_eq!(mapped[1].start_sec, 0.5);
     }
 
     #[test]

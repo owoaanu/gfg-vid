@@ -166,6 +166,23 @@ pub struct TimedWord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShortSegment {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default)]
+    pub source_start_sec: Option<f64>,
+    #[serde(default)]
+    pub source_end_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShortCaptionCue {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShortClip {
     pub id: usize,
     pub title: String,
@@ -173,6 +190,12 @@ pub struct ShortClip {
     pub hook: String,
     #[serde(default)]
     pub reason: String,
+    #[serde(default)]
+    pub narrative_arc: String,
+    #[serde(default)]
+    pub action_point: String,
+    #[serde(default)]
+    pub editing_tips: String,
     #[serde(default)]
     pub score: u8,
     pub start_sec: f64,
@@ -184,6 +207,12 @@ pub struct ShortClip {
     pub source_start_sec: Option<f64>,
     #[serde(default)]
     pub source_end_sec: Option<f64>,
+    /// Optional 2-3 stitched segments (if empty, treated as a single continuous clip using start_sec..end_sec)
+    #[serde(default)]
+    pub segments: Vec<ShortSegment>,
+    /// Optional user-proofread captions overriding auto-extracted captions when rendering
+    #[serde(default)]
+    pub custom_captions: Option<Vec<ShortCaptionCue>>,
     #[serde(default = "default_true")]
     pub selected: bool,
 }

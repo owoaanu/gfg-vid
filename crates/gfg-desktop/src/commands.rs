@@ -19,16 +19,17 @@ use gfg_core::media::{
 };
 use gfg_core::models::{
     CropRect, CutCategory, CutSegment, EpisodeFinishingConfig, EpisodeReviewState, InfoCallout,
-    ReviewMetrics, SeriesConfig, ShortClip, SpeakerIntro, TextStyleConfig, YouTubeChapter,
+    ReviewMetrics, SeriesConfig, ShortCaptionCue, ShortClip, SpeakerIntro, TextStyleConfig,
+    YouTubeChapter,
 };
 use gfg_core::packager::ProjectPackager;
 use gfg_core::render::{
     FFmpegRenderer, MasterOverlaySpec, MasterQuality, MasterRenderPlan, RenderOptions,
 };
 use gfg_core::shorts::{
-    detect_shorts_with_gemini, extract_source_subranges_for_edited_window,
-    map_edited_time_to_source, render_short_clip, RenderedShort, ShortLayout, ShortRenderConfig,
-    SubtitleStyle,
+    build_short_captions_preview, detect_shorts_with_gemini,
+    extract_source_subranges_for_edited_window, map_edited_time_to_source, render_short_clip,
+    RenderedShort, ShortLayout, ShortRenderConfig, SubtitleStyle,
 };
 use gfg_core::state::StateStore;
 use gfg_core::timeline::{
@@ -629,6 +630,8 @@ pub struct RenderShortsResponse {
 pub async fn generate_shorts(
     episode_id: usize,
     count: Option<usize>,
+    big_idea: Option<String>,
+    action_focus: Option<String>,
 ) -> Result<Vec<ShortClip>, String> {
     let store = StateStore::default();
     let mut state = store
@@ -656,21 +659,40 @@ pub async fn generate_shorts(
         std::env::var("GEMINI_API_KEY").unwrap_or_default()
     };
 
+    let effective_big_idea = big_idea
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = state.summary.trim();
+            if s.is_empty() { None } else { Some(s) }
+        });
+    let effective_action_focus = action_focus
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let mut shorts = detect_shorts_with_gemini(
         &gemini_key,
         Some(app_settings.gemini_model.as_str()),
         &retimed_cues,
         &state.title,
         count.unwrap_or(5),
+        effective_big_idea,
+        effective_action_focus,
     )
     .await
     .map_err(|e| e.to_string())?;
 
-    // Anchor each detected Short to raw source-video timestamps so later edits to main-video cuts
-    // never shift the Short to the wrong part of the episode.
+    // Anchor each detected Short (and every multi-segment stitch piece) to raw source-video timestamps
+    // so later edits to main-video cuts never shift the Short to the wrong part of the episode.
     for s in &mut shorts {
         s.source_start_sec = map_edited_time_to_source(s.start_sec, &keeps);
         s.source_end_sec = map_edited_time_to_source(s.end_sec, &keeps);
+        for seg in &mut s.segments {
+            seg.source_start_sec = map_edited_time_to_source(seg.start_sec, &keeps);
+            seg.source_end_sec = map_edited_time_to_source(seg.end_sec, &keeps);
+        }
     }
 
     state.shorts = shorts.clone();
@@ -695,8 +717,6 @@ pub fn save_shorts(episode_id: usize, mut shorts: Vec<ShortClip>) -> Result<Vec<
 
     for (idx, s) in shorts.iter_mut().enumerate() {
         s.id = idx + 1;
-        s.duration_sec = ((s.end_sec - s.start_sec).max(0.0) * 1000.0).round() / 1000.0;
-        // Re-anchor if missing or if the user manually edited the clip's edited-timeline bounds
         let prev = state.shorts.iter().find(|p| p.id == s.id);
         let bounds_changed = prev
             .map(|p| (p.start_sec - s.start_sec).abs() > 0.05 || (p.end_sec - s.end_sec).abs() > 0.05)
@@ -705,11 +725,120 @@ pub fn save_shorts(episode_id: usize, mut shorts: Vec<ShortClip>) -> Result<Vec<
             s.source_start_sec = map_edited_time_to_source(s.start_sec, &keeps);
             s.source_end_sec = map_edited_time_to_source(s.end_sec, &keeps);
         }
+        // Keep single-segment mirror in sync when bounds are edited directly
+        if s.segments.len() == 1 && bounds_changed {
+            s.segments[0].start_sec = s.start_sec;
+            s.segments[0].end_sec = s.end_sec;
+            s.segments[0].source_start_sec = s.source_start_sec;
+            s.segments[0].source_end_sec = s.source_end_sec;
+        } else {
+            for seg in &mut s.segments {
+                if seg.source_start_sec.is_none() || seg.source_end_sec.is_none() {
+                    seg.source_start_sec = map_edited_time_to_source(seg.start_sec, &keeps);
+                    seg.source_end_sec = map_edited_time_to_source(seg.end_sec, &keeps);
+                }
+            }
+        }
+
+        let total_dur = if !s.segments.is_empty() {
+            s.segments.iter().map(|seg| (seg.end_sec - seg.start_sec).max(0.0)).sum::<f64>()
+        } else {
+            (s.end_sec - s.start_sec).max(0.0)
+        };
+        s.duration_sec = (total_dur * 1000.0).round() / 1000.0;
     }
 
     state.shorts = shorts.clone();
     store.save_state(&mut state).map_err(|e| e.to_string())?;
     Ok(shorts)
+}
+
+#[tauri::command]
+pub fn get_short_captions(
+    episode_id: usize,
+    clip_id: usize,
+    tight_pacing: Option<bool>,
+) -> Result<Vec<ShortCaptionCue>, String> {
+    let store = StateStore::default();
+    let state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let clip = state
+        .shorts
+        .iter()
+        .find(|s| s.id == clip_id)
+        .ok_or_else(|| format!("Short clip #{} not found", clip_id))?;
+
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+    let raw_cues = if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
+        parse_vtt_file(&state.vtt_file).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let source_words = if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
+        load_word_timings_for_vtt(&state.vtt_file)
+    } else {
+        None
+    };
+
+    Ok(build_short_captions_preview(
+        clip,
+        &keeps,
+        &state.cuts,
+        &raw_cues,
+        source_words.as_deref(),
+        state.padding_sec,
+        tight_pacing.unwrap_or(true),
+    ))
+}
+
+#[tauri::command]
+pub fn save_short_captions(
+    episode_id: usize,
+    clip_id: usize,
+    captions: Option<Vec<ShortCaptionCue>>,
+) -> Result<ShortClip, String> {
+    let store = StateStore::default();
+    let mut state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let cleaned = captions.and_then(|list| {
+        let filtered: Vec<ShortCaptionCue> = list
+            .into_iter()
+            .filter(|c| !c.text.trim().is_empty() && c.end_sec > c.start_sec)
+            .map(|mut c| {
+                c.text = c.text.trim().to_string();
+                c
+            })
+            .collect();
+        if filtered.is_empty() {
+            None
+        } else {
+            Some(filtered)
+        }
+    });
+
+    let updated = {
+        let clip = state
+            .shorts
+            .iter_mut()
+            .find(|s| s.id == clip_id)
+            .ok_or_else(|| format!("Short clip #{} not found", clip_id))?;
+        clip.custom_captions = cleaned;
+        clip.clone()
+    };
+
+    store.save_state(&mut state).map_err(|e| e.to_string())?;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -827,7 +956,7 @@ pub async fn render_shorts(
     let selected: Vec<ShortClip> = state
         .shorts
         .iter()
-        .filter(|s| s.selected && s.end_sec > s.start_sec)
+        .filter(|s| s.selected && (s.end_sec > s.start_sec || !s.segments.is_empty()))
         .cloned()
         .collect();
 

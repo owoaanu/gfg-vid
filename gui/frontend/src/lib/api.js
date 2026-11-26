@@ -186,11 +186,13 @@ export async function getWaveform(episodeId) {
   return invokeTauri('get_waveform', { episodeId: Number(episodeId) });
 }
 
-export async function generateShorts(episodeId, count = 5) {
-  await logToTerminal('INFO', `Detecting ${count} short-form highlights for episode #${episodeId}`, 'SHORTS');
+export async function generateShorts(episodeId, count = 5, options = {}) {
+  await logToTerminal('INFO', `Detecting ${count} GFG short-form highlights for episode #${episodeId}`, 'SHORTS');
   return invokeTauri('generate_shorts', {
     episodeId: Number(episodeId),
     count: Number(count),
+    bigIdea: options.bigIdea ? String(options.bigIdea).trim() : null,
+    actionFocus: options.actionFocus ? String(options.actionFocus).trim() : null,
   });
 }
 
@@ -198,6 +200,22 @@ export async function saveShorts(episodeId, shorts) {
   return invokeTauri('save_shorts', {
     episodeId: Number(episodeId),
     shorts,
+  });
+}
+
+export async function getShortCaptions(episodeId, clipId, tightPacing = true) {
+  return invokeTauri('get_short_captions', {
+    episodeId: Number(episodeId),
+    clipId: Number(clipId),
+    tightPacing: Boolean(tightPacing),
+  });
+}
+
+export async function saveShortCaptions(episodeId, clipId, captions) {
+  return invokeTauri('save_short_captions', {
+    episodeId: Number(episodeId),
+    clipId: Number(clipId),
+    captions: captions && captions.length > 0 ? captions : null,
   });
 }
 

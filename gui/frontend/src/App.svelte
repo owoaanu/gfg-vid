@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Header from './components/Header.svelte';
   import MetricsBar from './components/MetricsBar.svelte';
   import VideoPlayer from './components/VideoPlayer.svelte';
@@ -13,6 +13,7 @@
   import BlockingLoader from './components/BlockingLoader.svelte';
   import ShortsPanel from './components/ShortsPanel.svelte';
   import FinishingPanel from './components/FinishingPanel.svelte';
+  import { formatDuration } from './lib/utils.js';
   import {
     listEpisodes,
     getSession,
@@ -33,8 +34,10 @@
   let episodesList = [];
   let appSettings = null;
   let filter = 'ALL';
-  let activeTab = 'cuts'; // 'cuts' | 'shorts'
+  let activeTab = 'cuts'; // 'cuts' | 'finishing' | 'shorts'
   let auditionMode = true;
+  let isPlayerExpanded = true;
+  let playerSectionEl;
 
   let currentTime = 0;
   let duration = 0;
@@ -256,8 +259,20 @@
     sessionData = { ...sessionData };
   }
 
-  function handlePreviewShort(sourceStartSec) {
+  function switchTab(nextTab) {
+    activeTab = nextTab;
+    // Keep the workspace minimalist: collapse the large player + timeline automatically
+    // when working in Finishing or Short-Form Studio (still manually expandable anytime).
+    isPlayerExpanded = nextTab === 'cuts';
+  }
+
+  async function handlePreviewShort(sourceStartSec) {
     auditionMode = true;
+    isPlayerExpanded = true;
+    await tick();
+    if (playerSectionEl) {
+      playerSectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
     if (videoPlayerRef) {
       videoPlayerRef.seek(sourceStartSec);
       videoPlayerRef.play();
@@ -329,53 +344,79 @@
       <!-- Telemetry Metrics Bar -->
       <MetricsBar {metrics} />
 
-      <!-- Video Player & In-Browser Auditioning -->
-      <VideoPlayer 
-        bind:this={videoPlayerRef}
-        episodeId={currentEpisodeId}
-        mediaPath={sessionData?.media_path || ''}
-        cuts={cutsList}
-        paddingSec={sessionData?.state?.padding_sec || 0.25}
-        bind:currentTime
-        bind:duration
-        bind:isPlaying
-        bind:auditionMode
-        onTimeUpdate={(t) => currentTime = t}
-        onDurationChange={(d) => duration = d}
-      />
+      <!-- Collapsible Video Player & Waveform Timeline Dock -->
+      <section class="player-dock" class:is-collapsed={!isPlayerExpanded} bind:this={playerSectionEl}>
+        <button
+          type="button"
+          class="player-dock-bar"
+          on:click={() => (isPlayerExpanded = !isPlayerExpanded)}
+          aria-expanded={isPlayerExpanded}
+        >
+          <span class="dock-left">
+            <span class="dock-chev">{isPlayerExpanded ? '▾' : '▸'}</span>
+            <span class="dock-title">Video Player &amp; Cut Timeline</span>
+            <span class="dock-time font-mono">
+              {formatDuration(currentTime)} / {formatDuration(duration || sessionData.state.total_duration_sec)}
+            </span>
+            {#if isPlaying}
+              <span class="dock-live-pill">● Playing</span>
+            {/if}
+          </span>
+          <span class="dock-right">
+            {isPlayerExpanded ? 'Collapse Player' : 'Expand Player'}
+          </span>
+        </button>
 
-      <!-- Visual Scrub Timeline Bar -->
-      <TimelineScrubber 
-        duration={duration || sessionData.state.total_duration_sec}
-        {currentTime}
-        cuts={cutsList}
-        waveform={waveformData}
-        paddingSec={sessionData?.state?.padding_sec || 0.25}
-        onSeek={handleSeek}
-        onAddCut={handleAddCustomCut}
-        onAudition={handleAuditionSelection}
-      />
+        <div class="player-dock-body" class:collapsed={!isPlayerExpanded}>
+          <!-- Video Player & In-Browser Auditioning -->
+          <VideoPlayer 
+            bind:this={videoPlayerRef}
+            episodeId={currentEpisodeId}
+            mediaPath={sessionData?.media_path || ''}
+            cuts={cutsList}
+            paddingSec={sessionData?.state?.padding_sec || 0.25}
+            bind:currentTime
+            bind:duration
+            bind:isPlaying
+            bind:auditionMode
+            onTimeUpdate={(t) => currentTime = t}
+            onDurationChange={(d) => duration = d}
+          />
+
+          <!-- Visual Scrub Timeline Bar -->
+          <TimelineScrubber 
+            duration={duration || sessionData.state.total_duration_sec}
+            {currentTime}
+            cuts={cutsList}
+            waveform={waveformData}
+            paddingSec={sessionData?.state?.padding_sec || 0.25}
+            onSeek={handleSeek}
+            onAddCut={handleAddCustomCut}
+            onAudition={handleAuditionSelection}
+          />
+        </div>
+      </section>
 
       <!-- Workspace Mode Switcher: Editorial Cuts vs Finishing & Release vs Short-Form Studio -->
       <div class="workspace-tabs">
         <button
           class="ws-tab"
           class:active={activeTab === 'cuts'}
-          on:click={() => (activeTab = 'cuts')}
+          on:click={() => switchTab('cuts')}
         >
           ✂️ Editorial Cuts ({metrics.total_cuts})
         </button>
         <button
           class="ws-tab"
           class:active={activeTab === 'finishing'}
-          on:click={() => (activeTab = 'finishing')}
+          on:click={() => switchTab('finishing')}
         >
           🎬 Finishing &amp; Release
         </button>
         <button
           class="ws-tab"
           class:active={activeTab === 'shorts'}
-          on:click={() => (activeTab = 'shorts')}
+          on:click={() => switchTab('shorts')}
         >
           📱 Short-Form Studio ({shortsList.length})
         </button>
@@ -400,6 +441,7 @@
         <ShortsPanel
           episodeId={currentEpisodeId}
           episodeTitle={sessionData?.state?.title || ''}
+          episodeSummary={sessionData?.state?.summary || ''}
           {currentTime}
           shorts={shortsList}
           savedCrop={sessionData?.state?.short_crop || null}
@@ -670,9 +712,94 @@
     align-self: flex-start;
     gap: 0.35rem;
     padding: 0.25rem;
+    margin-bottom: 0.9rem;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
+  }
+
+  .player-dock {
+    margin-bottom: 0.85rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: rgba(15, 23, 42, 0.35);
+    overflow: hidden;
+  }
+
+  .player-dock-bar {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.5rem 0.9rem;
+    background: rgba(255, 255, 255, 0.03);
+    border: none;
+    border-bottom: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.15s ease;
+  }
+
+  .player-dock.is-collapsed .player-dock-bar {
+    border-bottom: none;
+  }
+
+  .player-dock-bar:hover {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
+  }
+
+  .dock-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+
+  .dock-chev {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+    width: 12px;
+    display: inline-block;
+  }
+
+  .dock-title {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .dock-time {
+    font-size: 0.72rem;
+    color: var(--accent-cyan);
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    background: rgba(34, 211, 238, 0.08);
+  }
+
+  .dock-live-pill {
+    font-size: 0.68rem;
+    font-weight: 600;
+    color: #4ade80;
+    background: rgba(34, 197, 94, 0.14);
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+  }
+
+  .dock-right {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .player-dock-body {
+    padding: 0.65rem 0.75rem 0.45rem;
+  }
+
+  .player-dock-body.collapsed {
+    display: none;
   }
 
   .ws-tab {
