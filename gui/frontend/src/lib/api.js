@@ -282,7 +282,7 @@ export async function renderMasterEpisode(episodeId, options = {}) {
     episodeId: Number(episodeId),
     quality: options.quality || 'youtube_1440p',
     loudnorm: options.loudnorm !== undefined ? Boolean(options.loudnorm) : true,
-    punchInZoom: options.punchInZoom !== undefined ? Boolean(options.punchInZoom) : true,
+    punchInZoom: options.punchInZoom !== undefined ? Boolean(options.punchInZoom) : false,
     burnSubtitles: options.burnSubtitles !== undefined ? Boolean(options.burnSubtitles) : false,
   });
 }
@@ -292,7 +292,7 @@ export async function renderMasterPreview(episodeId, options = {}) {
   return invokeTauri('render_master_preview', {
     episodeId: Number(episodeId),
     loudnorm: options.loudnorm !== undefined ? Boolean(options.loudnorm) : true,
-    punchInZoom: options.punchInZoom !== undefined ? Boolean(options.punchInZoom) : true,
+    punchInZoom: options.punchInZoom !== undefined ? Boolean(options.punchInZoom) : false,
   });
 }
 

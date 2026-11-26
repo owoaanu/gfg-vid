@@ -13,7 +13,7 @@
     output_dir: 'output',
     default_padding_sec: 0.25,
     min_silence_sec: 1.5,
-    punch_in_zoom: true,
+    punch_in_zoom: false,
     loudnorm: true,
     editorial_profile: 'gfg_convener_prayer',
     default_export_format: 'all',

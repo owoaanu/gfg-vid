@@ -71,10 +71,10 @@
     punch_in_zoom: true,
   };
 
-  // Master Export Options
+  // Master Export Options (keep punchInZoom OFF by default so full-screen webinar slides are never cropped!)
   let quality = 'youtube_1440p';
   let loudnorm = true;
-  let punchInZoom = true;
+  let punchInZoom = false;
   let burnSubtitles = false;
 
   // Live 16:9 Broadcast Preview Monitor state
@@ -156,7 +156,6 @@
           quality = s.default_render_quality;
         }
         if (s.loudnorm !== undefined) loudnorm = Boolean(s.loudnorm);
-        if (s.punch_in_zoom !== undefined) punchInZoom = Boolean(s.punch_in_zoom);
         if (s.org_website_domain) {
           newCalloutText = `${s.org_website_domain}/community`;
           activePreviewCalloutText = `${s.org_website_domain}/community`;
@@ -1077,9 +1076,9 @@
           <span>-14 LUFS Audio</span>
         </label>
 
-        <label class="check-pill">
+        <label class="check-pill" title="Keep OFF for slide decks/webinars so slide text near edges is never cropped. Only enable for centered talking-head videos.">
           <input type="checkbox" bind:checked={punchInZoom} disabled={isRenderingMaster} />
-          <span>112% Punch-In Cuts</span>
+          <span>112% Punch-In Cuts <em style="opacity:0.65; font-style:normal">(talking-head only)</em></span>
         </label>
 
         <label class="check-pill">

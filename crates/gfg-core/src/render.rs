@@ -82,7 +82,7 @@ impl Default for MasterRenderPlan {
             quality: MasterQuality::Youtube1080p,
             crossfade_ms: 10.0,
             loudnorm: true,
-            punch_in_zoom: true,
+            punch_in_zoom: false,
             fps: 30.0,
             source_width: 1920,
             source_height: 1080,

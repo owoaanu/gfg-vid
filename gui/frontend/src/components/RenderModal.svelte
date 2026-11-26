@@ -9,7 +9,7 @@
 
   let quality = 'draft';
   let loudnorm = true;
-  let punchInZoom = true;
+  let punchInZoom = false;
   let burnSubtitles = false;
   let renderPercent = 0;
   let renderStage = '';
