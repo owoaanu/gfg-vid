@@ -34,6 +34,7 @@ fn main() {
             commands::detect_callouts,
             commands::generate_youtube_kit,
             commands::render_master_episode,
+            commands::render_master_preview,
             commands::save_uploaded_file,
             commands::list_input_files,
             commands::ingest_episode,

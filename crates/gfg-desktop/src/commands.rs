@@ -26,8 +26,9 @@ use gfg_core::render::{
     FFmpegRenderer, MasterOverlaySpec, MasterQuality, MasterRenderPlan, RenderOptions,
 };
 use gfg_core::shorts::{
-    detect_shorts_with_gemini, map_edited_time_to_source, render_short_clip, RenderedShort,
-    ShortLayout, ShortRenderConfig, SubtitleStyle,
+    detect_shorts_with_gemini, extract_source_subranges_for_edited_window,
+    map_edited_time_to_source, render_short_clip, RenderedShort, ShortLayout, ShortRenderConfig,
+    SubtitleStyle,
 };
 use gfg_core::state::StateStore;
 use gfg_core::timeline::{
@@ -1450,6 +1451,222 @@ pub async fn render_master_episode(
         duration_sec: total_dur,
         content_offset_sec: (content_offset * 1000.0).round() / 1000.0,
         overlays_applied: overlays.len(),
+    })
+}
+
+#[derive(Serialize)]
+pub struct MasterPreviewResponse {
+    pub preview_path: String,
+    pub duration_sec: f64,
+    pub stream_port: u16,
+}
+
+/// Renders a fast (~15-25s) 720p `ultrafast` preview MP4 combining:
+/// `[Intro Video] -> [Thumbnail Card] -> [First 12s of Cleaned Teaching + Speaker Lower-Third + First Callout] -> [Outro Card]`
+/// with real Intro/Outro BG music fades so the producer can watch & hear the full flow before rendering the full episode!
+#[tauri::command]
+pub async fn render_master_preview(
+    episode_id: usize,
+    loudnorm: Option<bool>,
+    punch_in_zoom: Option<bool>,
+) -> Result<MasterPreviewResponse, String> {
+    let store = StateStore::default();
+    let state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let app_settings = get_app_settings().unwrap_or_default();
+    let v_path = resolve_media(&state.video_file);
+    let resolved_media = fs::canonicalize(&v_path).unwrap_or(v_path);
+    if !resolved_media.exists() {
+        return Err(format!("Source media not found: {:?}", resolved_media));
+    }
+
+    let media_info = probe_media(&resolved_media).await.unwrap_or_default();
+    let finishing = &state.finishing;
+
+    let out_root = PathBuf::from(if !app_settings.output_dir.trim().is_empty() {
+        app_settings.output_dir.clone()
+    } else {
+        "output".to_string()
+    });
+    let master_dir = out_root.join(format!("episode_{:02}_master", episode_id));
+    let overlays_dir = master_dir.join("_overlays");
+    fs::create_dir_all(&overlays_dir).map_err(|e| e.to_string())?;
+
+    let intro_path = non_empty_path(
+        &finishing.intro_video_path,
+        &app_settings.default_intro_video_path,
+    );
+    let thumb_path = finishing
+        .thumbnail_image_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).exists())
+        .map(PathBuf::from);
+    let outro_path = non_empty_path(
+        &finishing.outro_image_path,
+        &app_settings.default_outro_image_path,
+    );
+    let bg_music_path = non_empty_path(
+        &finishing.bg_music_path,
+        &app_settings.default_bg_music_path,
+    );
+
+    let (_, _, content_offset) = compute_master_content_offset(finishing, &app_settings).await;
+
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+    let sample_window_sec = 12.0;
+    let preview_keeps = extract_source_subranges_for_edited_window(&keeps, 0.0, sample_window_sec);
+    if preview_keeps.is_empty() {
+        return Err("Episode has no surviving content after cuts to preview.".to_string());
+    }
+
+    let mut overlays: Vec<MasterOverlaySpec> = Vec::new();
+    if finishing.show_speaker_lower_third {
+        let lt_out = overlays_dir.join("preview_speaker_lt.png");
+        let custom_lt = non_empty_path(
+            &finishing.custom_speaker_lt_png,
+            &app_settings.default_speaker_lt_png_path,
+        );
+        let ok = if let Some(ref cp) = custom_lt {
+            render_custom_overlay_png(
+                cp.to_str().unwrap_or_default(),
+                OverlayPlacement::SpeakerLowerLeft,
+                &lt_out,
+            )
+            .is_ok()
+        } else {
+            let speaker_name = if !finishing.speaker_name.trim().is_empty() {
+                finishing.speaker_name.trim().to_string()
+            } else if !app_settings.default_speaker_name.trim().is_empty() {
+                app_settings.default_speaker_name.trim().to_string()
+            } else {
+                "Joseph Mayaki".to_string()
+            };
+            let speaker_role = if !finishing.speaker_role.trim().is_empty() {
+                finishing.speaker_role.trim().to_string()
+            } else if !app_settings.default_speaker_title.trim().is_empty() {
+                app_settings.default_speaker_title.trim().to_string()
+            } else {
+                "CONVENER".to_string()
+            };
+            render_gfg_speaker_lower_third_png(&speaker_name, &speaker_role, None, &lt_out).is_ok()
+        };
+        if ok {
+            // Show speaker lower-third cleanly inside the 12s sample (clamped so it's always visible!)
+            let lt_start = finishing.speaker_lt_start_sec.clamp(1.0, 2.5);
+            overlays.push(MasterOverlaySpec {
+                png_path: lt_out,
+                start_sec: content_offset + lt_start,
+                duration_sec: 4.5,
+            });
+        }
+    }
+
+    if let Some(first_co) = finishing
+        .callouts
+        .iter()
+        .find(|c| c.enabled && !c.text.trim().is_empty())
+    {
+        let co_out = overlays_dir.join("preview_callout.png");
+        let ok = if let Some(ref cp) = first_co.custom_png_path {
+            if !cp.trim().is_empty() && Path::new(cp.trim()).exists() {
+                render_custom_overlay_png(cp.trim(), OverlayPlacement::CenteredCallout, &co_out)
+                    .is_ok()
+            } else {
+                render_gfg_callout_banner_png(&first_co.text, &co_out).is_ok()
+            }
+        } else {
+            render_gfg_callout_banner_png(&first_co.text, &co_out).is_ok()
+        };
+        if ok {
+            overlays.push(MasterOverlaySpec {
+                png_path: co_out,
+                start_sec: content_offset + 7.2,
+                duration_sec: 4.2,
+            });
+        }
+    }
+
+    let plan = MasterRenderPlan {
+        quality: MasterQuality::Draft,
+        crossfade_ms: 10.0,
+        loudnorm: loudnorm.unwrap_or(app_settings.loudnorm),
+        punch_in_zoom: punch_in_zoom.unwrap_or(app_settings.punch_in_zoom),
+        fps: media_info.fps,
+        source_width: media_info.width,
+        source_height: media_info.height,
+        intro_video_path: intro_path,
+        thumbnail_image_path: thumb_path,
+        thumbnail_hold_sec: finishing.thumbnail_hold_sec,
+        outro_image_path: outro_path,
+        outro_hold_sec: finishing.outro_hold_sec.min(4.5),
+        bg_music_path,
+        bg_music_volume_db: finishing.bg_music_volume_db,
+        overlays,
+        subtitle_path: None,
+    };
+
+    // Build synthetic cut list that keeps ONLY `preview_keeps` so we reuse `render_master_episode` cleanly
+    let mut synthetic_cuts: Vec<CutSegment> = Vec::new();
+    let mut cursor = 0.0;
+    let mut cid = 1usize;
+    for &(ks, ke) in &preview_keeps {
+        if ks > cursor + 0.01 {
+            synthetic_cuts.push(CutSegment {
+                id: cid,
+                start_sec: cursor,
+                end_sec: ks,
+                duration_sec: ks - cursor,
+                category: CutCategory::Technical,
+                reason: "Preview trim".into(),
+                transcript_snippet: String::new(),
+                approved: true,
+            });
+            cid += 1;
+        }
+        cursor = ke;
+    }
+    if state.total_duration_sec > cursor + 0.01 {
+        synthetic_cuts.push(CutSegment {
+            id: cid,
+            start_sec: cursor,
+            end_sec: state.total_duration_sec,
+            duration_sec: state.total_duration_sec - cursor,
+            category: CutCategory::Technical,
+            reason: "Preview trim".into(),
+            transcript_snippet: String::new(),
+            approved: true,
+        });
+    }
+
+    let preview_mp4 = master_dir.join(format!("episode_{:02}_preview_sample.mp4", episode_id));
+    let renderer = FFmpegRenderer::default();
+    let (rendered_path, total_dur) = renderer
+        .render_master_episode(
+            &resolved_media,
+            state.total_duration_sec,
+            &synthetic_cuts,
+            0.0,
+            &preview_mp4,
+            &plan,
+            |_| {},
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let canonical = fs::canonicalize(&rendered_path).unwrap_or(rendered_path);
+    Ok(MasterPreviewResponse {
+        preview_path: canonical.to_string_lossy().to_string(),
+        duration_sec: total_dur,
+        stream_port: crate::stream::get_stream_port(),
     })
 }
 

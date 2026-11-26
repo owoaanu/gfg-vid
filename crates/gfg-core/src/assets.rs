@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use base64::Engine as _;
 use resvg::tiny_skia;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -7,6 +8,24 @@ use std::sync::LazyLock;
 use usvg::{fontdb, Options, Tree};
 
 use crate::media::read_image_file_as_data_url;
+
+// Embedded official blank GFG transparent PNG templates (compiled right into the binary!)
+const BLANK_SPEAKER_LT_PNG: &[u8] = include_bytes!("../assets/gfg_speaker_lower_third_blank.png");
+const BLANK_CALLOUT_BANNER_PNG: &[u8] = include_bytes!("../assets/gfg_callout_banner_blank.png");
+
+static BLANK_SPEAKER_LT_DATA_URI: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(BLANK_SPEAKER_LT_PNG)
+    )
+});
+
+static BLANK_CALLOUT_BANNER_DATA_URI: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(BLANK_CALLOUT_BANNER_PNG)
+    )
+});
 
 // Cached system font database — avoids ~10s font reload on every PNG render!
 static FONT_DB: LazyLock<fontdb::Database> = LazyLock::new(|| {
@@ -436,12 +455,12 @@ pub enum OverlayPlacement {
     CenteredCallout,
 }
 
-/// Builds a transparent 1920x1080 SVG for the GFG gold-and-green Speaker Lower-Third
-/// (matching Attachment 1: circular gold-ringed tree badge + sweeping curved white banner + forest-green role pill).
+/// Builds a transparent 1920x1080 SVG using the official blank GFG Speaker Lower-Third PNG
+/// (`768x144`) scaled cleanly into the broadcast lower-left safe zone with dynamic Speaker Name & Role.
 pub fn build_gfg_speaker_lower_third_svg(
     speaker_name: &str,
     speaker_role: &str,
-    logo_path: Option<&str>,
+    _logo_path: Option<&str>,
 ) -> String {
     let name = if speaker_name.trim().is_empty() {
         "Joseph Mayaki"
@@ -456,124 +475,33 @@ pub fn build_gfg_speaker_lower_third_svg(
 
     let name_len = name.chars().count();
     let name_fs: u32 = if name_len > 26 {
-        38
+        26
     } else if name_len > 20 {
-        44
+        32
     } else {
-        50
+        38
     };
-    // Dynamically size banner width to comfortably hold the name with generous right sweep
-    let bar_w: f64 = ((245.0 + (name_len as f64) * (name_fs as f64) * 0.62) + 210.0).clamp(900.0, 1320.0);
-    let role_w: f64 = ((role.chars().count() as f64) * 30.0 + 310.0).clamp(540.0, bar_w - 140.0);
+    let role_fs: u32 = if role.chars().count() > 18 { 15 } else { 19 };
 
-    // Optional embedded logo inside the circular badge (fallback: crisp white GFG tree)
-    let badge_inner = if let Some(lp) = logo_path {
-        if !lp.trim().is_empty() && Path::new(lp).exists() {
-            if let Ok(uri) = read_image_file_as_data_url(lp) {
-                format!(
-                    r##"<clipPath id="badgeClip"><circle cx="84" cy="84" r="65"/></clipPath>
-    <image href="{uri}" x="19" y="19" width="130" height="130" clip-path="url(#badgeClip)" preserveAspectRatio="xMidYMid slice"/>"##,
-                    uri = uri
-                )
-            } else {
-                gfg_tree_emblem_svg()
-            }
-        } else {
-            gfg_tree_emblem_svg()
-        }
-    } else {
-        gfg_tree_emblem_svg()
-    };
-
+    // Official blank PNG is 768x144 -> scaled 1.25x = 960x180 placed at (84, 842)
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
-  <g transform="translate(88, 842)">
-    <!-- Bottom forest-green role pill with layered metallic gold sweep -->
-    <path d="M 122 114 L {r_out} 114 C {r_out_c} 114, {r_out_c2} 162, {r_out_b} 162 L 122 162 Z" fill="#C59D47"/>
-    <path d="M 122 114 L {r_mid} 114 C {r_mid_c} 114, {r_mid_c2} 162, {r_mid_b} 162 L 122 162 Z" fill="#8A6A28"/>
-    <path d="M 122 114 L {r_in} 114 C {r_in_c} 114, {r_in_c2} 162, {r_in_b} 162 L 122 162 Z" fill="#185A2A"/>
-
-    <!-- Sleek black horizontal accent rail below white banner -->
-    <rect x="128" y="113" width="{rail_w}" height="10" fill="#111111"/>
-    <rect x="{rail_cap}" y="113" width="18" height="10" fill="#8A6A28"/>
-    <rect x="{rail_cap2}" y="113" width="8" height="10" fill="#C59D47"/>
-
-    <!-- Main sweeping white banner with layered metallic gold borders -->
-    <path d="M 134 14 L {b_out} 14 C {b_out_c1} 14, {b_out_c2} 114, {b_out_b} 114 L 134 114 Z" fill="#C59D47"/>
-    <path d="M 134 14 L {b_mid} 14 C {b_mid_c1} 14, {b_mid_c2} 114, {b_mid_b} 114 L 134 114 Z" fill="#7D5E20"/>
-    <path d="M 134 21 L {b_in} 21 C {b_in_c1} 21, {b_in_c2} 107, {b_in_b} 107 L 134 107 Z" fill="#FFFFFF"/>
-
-    <!-- Inner gold accent rule inside white banner -->
-    <rect x="172" y="92" width="{inner_rule}" height="6" rx="3" fill="#C89F48"/>
-
-    <!-- Speaker Name & Role -->
-    <text x="206" y="76" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{name_fs}" font-weight="700" fill="#111111" letter-spacing="0.8">{name}</text>
-    <text x="208" y="150" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="27" font-weight="600" fill="#FFFFFF" letter-spacing="5.5">{role}</text>
-
-    <!-- Left Circular Gold-Ringed Emblem -->
-    <circle cx="84" cy="84" r="82" fill="#C59D47"/>
-    <circle cx="84" cy="84" r="66" fill="#185A2A"/>
-    {badge_inner}
+  <g transform="translate(84, 842) scale(1.25)">
+    <image href="{bg_uri}" x="0" y="0" width="768" height="144"/>
+    <text x="176" y="68" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{name_fs}" font-weight="700" fill="#0A0A0A" letter-spacing="0.5">{name}</text>
+    <text x="176" y="130" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{role_fs}" font-weight="600" fill="#FFFFFF" letter-spacing="4.0">{role}</text>
   </g>
 </svg>
 "##,
-        r_out = role_w + 18.0,
-        r_out_c = role_w + 12.0,
-        r_out_c2 = role_w - 6.0,
-        r_out_b = role_w - 32.0,
-        r_mid = role_w + 8.0,
-        r_mid_c = role_w + 2.0,
-        r_mid_c2 = role_w - 16.0,
-        r_mid_b = role_w - 42.0,
-        r_in = role_w - 4.0,
-        r_in_c = role_w - 10.0,
-        r_in_c2 = role_w - 28.0,
-        r_in_b = role_w - 52.0,
-        rail_w = (bar_w - 220.0).max(480.0),
-        rail_cap = (128.0 + (bar_w - 220.0).max(480.0)),
-        rail_cap2 = (128.0 + (bar_w - 220.0).max(480.0) + 18.0),
-        b_out = bar_w,
-        b_out_c1 = bar_w + 16.0,
-        b_out_c2 = bar_w - 30.0,
-        b_out_b = bar_w - 108.0,
-        b_mid = bar_w - 14.0,
-        b_mid_c1 = bar_w + 2.0,
-        b_mid_c2 = bar_w - 44.0,
-        b_mid_b = bar_w - 122.0,
-        b_in = bar_w - 30.0,
-        b_in_c1 = bar_w - 18.0,
-        b_in_c2 = bar_w - 56.0,
-        b_in_b = bar_w - 130.0,
-        inner_rule = (bar_w - 320.0).max(420.0),
+        bg_uri = BLANK_SPEAKER_LT_DATA_URI.as_str(),
         name_fs = name_fs,
+        role_fs = role_fs,
         name = html_escape(name),
         role = html_escape(&role),
-        badge_inner = badge_inner,
     )
 }
 
-fn gfg_tree_emblem_svg() -> String {
-    r##"<g fill="none" stroke="#FFFFFF" stroke-linecap="round" stroke-linejoin="round">
-      <!-- Trunk -->
-      <path d="M84 120 L84 54" stroke-width="7"/>
-      <!-- Roots -->
-      <path d="M84 114 C75 124, 62 128, 48 130 M84 116 C78 128, 70 135, 62 139 M84 114 C93 124, 106 128, 120 130 M84 116 C90 128, 98 135, 106 139 M84 118 L84 142" stroke-width="3.6"/>
-      <!-- Main branches -->
-      <path d="M84 88 C68 82, 54 72, 44 58 M84 84 C100 78, 114 68, 124 54 M84 72 C70 62, 60 50, 56 38 M84 72 C98 62, 108 50, 112 38 M84 58 L74 36 M84 58 L94 36" stroke-width="4.2"/>
-    </g>
-    <g fill="#FFFFFF">
-      <circle cx="84" cy="30" r="6"/><circle cx="67" cy="34" r="5.5"/><circle cx="101" cy="34" r="5.5"/>
-      <circle cx="52" cy="44" r="5.5"/><circle cx="116" cy="44" r="5.5"/>
-      <circle cx="40" cy="59" r="5"/><circle cx="128" cy="59" r="5"/>
-      <circle cx="46" cy="74" r="4.8"/><circle cx="122" cy="74" r="4.8"/>
-      <circle cx="63" cy="52" r="5"/><circle cx="105" cy="52" r="5"/>
-      <circle cx="75" cy="45" r="4.8"/><circle cx="93" cy="45" r="4.8"/>
-      <circle cx="56" cy="64" r="4.5"/><circle cx="112" cy="64" r="4.5"/>
-    </g>"##
-        .to_string()
-}
-
-/// Renders the GFG gold-and-green Speaker Lower-Third PNG (1920x1080 transparent).
+/// Renders the GFG Speaker Lower-Third PNG (1920x1080 transparent) using the official blank template.
 pub fn render_gfg_speaker_lower_third_png<P: AsRef<Path>>(
     speaker_name: &str,
     speaker_role: &str,
@@ -584,8 +512,8 @@ pub fn render_gfg_speaker_lower_third_png<P: AsRef<Path>>(
     render_svg_to_png(&svg, 1920, 1080, output_png_path)
 }
 
-/// Builds a transparent 1920x1080 SVG for the centered GFG gold-and-green Info / Link Callout Banner
-/// (matching Attachment 3: symmetric curved white-and-gold bowl banner + centered forest-green bottom tab).
+/// Builds a transparent 1920x1080 SVG using the official blank GFG Centered Callout Banner PNG
+/// (`906x120`) scaled cleanly into the bottom-center safe zone with centered dynamic text/URL.
 pub fn build_gfg_callout_banner_svg(callout_text: &str) -> String {
     let text = if callout_text.trim().is_empty() {
         "godfirstgeneration.org/community"
@@ -594,98 +522,29 @@ pub fn build_gfg_callout_banner_svg(callout_text: &str) -> String {
     };
     let len = text.chars().count();
     let fs: u32 = if len > 46 {
-        32
+        22
     } else if len > 36 {
-        38
+        28
     } else {
-        44
+        35
     };
-    // Total symmetric banner width centered at x=960
-    let w: f64 = ((len as f64) * (fs as f64) * 0.60 + 280.0).clamp(860.0, 1520.0);
-    let left = (1920.0 - w) / 2.0;
-    let right = left + w;
-    let tab_w = (w * 0.42).clamp(380.0, 620.0);
-    let tab_l = 960.0 - tab_w / 2.0;
-    let tab_r = 960.0 + tab_w / 2.0;
-    let rail_w = (w * 0.68).clamp(560.0, 1060.0);
-    let rail_l = 960.0 - rail_w / 2.0;
-    let rule_w = (w - 230.0).max(520.0);
-    let rule_l = 960.0 - rule_w / 2.0;
 
+    // Official blank PNG is 906x120 -> scaled 1.25x = 1132.5x150, centered at x=393.75, y=866
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
-  <g transform="translate(0, 868)">
-    <!-- Bottom centered forest-green curved tab with layered metallic gold rim -->
-    <path d="M {tl_o} 102 L {tr_o} 102 C {tr_o} 138, {tr_oi} 152, {tr_ob} 152 L {tl_ob} 152 C {tl_oi} 152, {tl_o} 138, {tl_o} 102 Z" fill="#C59D47"/>
-    <path d="M {tl_m} 102 L {tr_m} 102 C {tr_m} 134, {tr_mi} 148, {tr_mb} 148 L {tl_mb} 148 C {tl_mi} 148, {tl_m} 134, {tl_m} 102 Z" fill="#8A6A28"/>
-    <path d="M {tl_i} 102 L {tr_i} 102 C {tr_i} 130, {tr_ii} 144, {tr_ib} 144 L {tl_ib} 144 C {tl_ii} 144, {tl_i} 130, {tl_i} 102 Z" fill="#185A2A"/>
-
-    <!-- Centered black accent rail with metallic gold tips -->
-    <rect x="{rail_l}" y="100" width="{rail_w}" height="10" fill="#111111"/>
-    <rect x="{rail_cap_l}" y="100" width="14" height="10" fill="#A88438"/>
-    <rect x="{rail_cap_r}" y="100" width="14" height="10" fill="#A88438"/>
-
-    <!-- Symmetric curved white banner with 3-tier metallic gold border -->
-    <path d="M {l} 4 L {r} 4 C {r} 66, {r_c1} 102, {r_b} 102 L {l_b} 102 C {l_c1} 102, {l} 66, {l} 4 Z" fill="#C59D47"/>
-    <path d="M {l2} 4 L {r2} 4 C {r2} 62, {r2_c1} 98, {r2_b} 98 L {l2_b} 98 C {l2_c1} 98, {l2} 62, {l2} 4 Z" fill="#7D5E20"/>
-    <path d="M {l3} 10 L {r3} 10 C {r3} 58, {r3_c1} 92, {r3_b} 92 L {l3_b} 92 C {l3_c1} 92, {l3} 58, {l3} 10 Z" fill="#FFFFFF"/>
-
-    <!-- Inner gold underline -->
-    <rect x="{rule_l}" y="80" width="{rule_w}" height="5.5" rx="2.75" fill="#C89F48"/>
-
-    <!-- Centered Callout / URL Text -->
-    <text x="960" y="64" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" fill="#111111" letter-spacing="0.6">{text}</text>
+  <g transform="translate(393.75, 866) scale(1.25)">
+    <image href="{bg_uri}" x="0" y="0" width="906" height="120"/>
+    <text x="453" y="49" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" fill="#0A0A0A" letter-spacing="0.4">{text}</text>
   </g>
 </svg>
 "##,
-        tl_o = tab_l - 14.0,
-        tr_o = tab_r + 14.0,
-        tr_oi = tab_r - 2.0,
-        tr_ob = tab_r - 30.0,
-        tl_ob = tab_l + 30.0,
-        tl_oi = tab_l + 2.0,
-        tl_m = tab_l - 6.0,
-        tr_m = tab_r + 6.0,
-        tr_mi = tab_r - 8.0,
-        tr_mb = tab_r - 34.0,
-        tl_mb = tab_l + 34.0,
-        tl_mi = tab_l + 8.0,
-        tl_i = tab_l + 4.0,
-        tr_i = tab_r - 4.0,
-        tr_ii = tab_r - 16.0,
-        tr_ib = tab_r - 40.0,
-        tl_ib = tab_l + 40.0,
-        tl_ii = tab_l + 16.0,
-        rail_l = rail_l,
-        rail_w = rail_w,
-        rail_cap_l = rail_l - 14.0,
-        rail_cap_r = rail_l + rail_w,
-        l = left,
-        r = right,
-        r_c1 = right - 26.0,
-        r_b = right - 96.0,
-        l_b = left + 96.0,
-        l_c1 = left + 26.0,
-        l2 = left + 16.0,
-        r2 = right - 16.0,
-        r2_c1 = right - 38.0,
-        r2_b = right - 104.0,
-        l2_b = left + 104.0,
-        l2_c1 = left + 38.0,
-        l3 = left + 32.0,
-        r3 = right - 32.0,
-        r3_c1 = right - 50.0,
-        r3_b = right - 110.0,
-        l3_b = left + 110.0,
-        l3_c1 = left + 50.0,
-        rule_l = rule_l,
-        rule_w = rule_w,
+        bg_uri = BLANK_CALLOUT_BANNER_DATA_URI.as_str(),
         fs = fs,
         text = html_escape(text),
     )
 }
 
-/// Renders the centered GFG gold-and-green Callout Banner PNG (1920x1080 transparent).
+/// Renders the centered GFG Callout Banner PNG (1920x1080 transparent) using the official blank template.
 pub fn render_gfg_callout_banner_png<P: AsRef<Path>>(
     callout_text: &str,
     output_png_path: P,

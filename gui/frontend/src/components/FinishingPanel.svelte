@@ -5,6 +5,8 @@
     detectCallouts,
     generateYoutubeKit,
     renderMasterEpisode,
+    renderMasterPreview,
+    extractPreviewFrame,
     mapEditedToSource,
     readImageDataUrl,
     getAppSettings,
@@ -13,6 +15,8 @@
   } from '../lib/api.js';
   import { runBackgroundTask } from '../lib/tasks.js';
   import { formatDuration } from '../lib/utils.js';
+  import blankSpeakerLtUrl from '../assets/gfg_speaker_lower_third_blank.png';
+  import blankCalloutUrl from '../assets/gfg_callout_banner_blank.png';
 
   export let episodeId = 1;
   export let episodeTitle = '';
@@ -63,10 +67,17 @@
   let punchInZoom = true;
   let burnSubtitles = false;
 
-  // Image Previews
+  // Live 16:9 Broadcast Preview Monitor state
+  let previewMode = 'speaker_lt'; // 'thumbnail' | 'speaker_lt' | 'callout' | 'outro' | 'video'
+  let episodeFrameUrl = '';
+  let isLoadingFrame = false;
   let thumbPreviewUrl = '';
   let outroPreviewUrl = '';
   let customLtPreviewUrl = '';
+  let activeCalloutCustomPngUrl = '';
+  let previewVideoUrl = '';
+  let previewVideoDur = 0;
+  let isRenderingPreview = false;
 
   // UI state
   let isDetectingCallouts = false;
@@ -83,6 +94,7 @@
   let newCalloutTime = 30;
   let newCalloutDur = 6;
   let activePreviewCalloutText = 'godfirstgeneration.org/community';
+  let activePreviewCalloutCustomPath = '';
 
   let lastEpId = episodeId;
 
@@ -106,6 +118,9 @@
     tagsInput = (cfg.youtube_tags || []).join(', ');
     if (cfg.callouts.length > 0) {
       activePreviewCalloutText = cfg.callouts[0].text || activePreviewCalloutText;
+      activePreviewCalloutCustomPath = cfg.callouts[0].custom_png_path || '';
+    } else {
+      activePreviewCalloutCustomPath = '';
     }
     refreshPreviews();
   }
@@ -122,19 +137,23 @@
         if (s.punch_in_zoom !== undefined) punchInZoom = Boolean(s.punch_in_zoom);
         if (s.org_website_domain) {
           newCalloutText = `${s.org_website_domain}/community`;
+          activePreviewCalloutText = `${s.org_website_domain}/community`;
         }
       }
     } catch (e) {
       console.warn('Could not load global finishing defaults:', e);
     }
     hydrateFromProps();
+    await grabEpisodeFrame(null);
   });
 
   $: if (episodeId !== lastEpId) {
     lastEpId = episodeId;
     lastMasterResult = null;
+    previewVideoUrl = '';
     errorMsg = '';
     hydrateFromProps();
+    grabEpisodeFrame(null);
   }
 
   $: effectiveIntro = cfg.intro_video_path || globalDefaults.default_intro_video_path || '';
@@ -142,15 +161,36 @@
   $: effectiveMusic = cfg.bg_music_path || globalDefaults.default_bg_music_path || '';
   $: effectiveSpeakerLtPng = cfg.custom_speaker_lt_png || globalDefaults.default_speaker_lt_png_path || '';
 
+  // Exact font-size rules mirroring `crates/gfg-core/src/assets.rs`
+  $: displaySpeakerName = (cfg.speaker_name || 'Joseph Mayaki').trim();
+  $: displaySpeakerRole = (cfg.speaker_role || 'CONVENER').trim().toUpperCase();
+  $: speakerNameFs = displaySpeakerName.length > 26 ? 26 : displaySpeakerName.length > 20 ? 32 : 38;
+  $: speakerRoleFs = displaySpeakerRole.length > 18 ? 15 : 19;
+
+  $: displayCalloutText = (activePreviewCalloutText || 'godfirstgeneration.org/community').trim();
+  $: calloutFs = displayCalloutText.length > 46 ? 22 : displayCalloutText.length > 36 ? 28 : 35;
+
   function baseName(p) {
     if (!p) return '';
     return p.split('/').pop().split('\\').pop();
+  }
+
+  async function grabEpisodeFrame(ts = null) {
+    isLoadingFrame = true;
+    try {
+      episodeFrameUrl = await extractPreviewFrame(episodeId, ts);
+    } catch (e) {
+      console.warn('Could not extract episode preview frame:', e);
+    } finally {
+      isLoadingFrame = false;
+    }
   }
 
   async function refreshPreviews() {
     thumbPreviewUrl = await loadImg(cfg.thumbnail_image_path);
     outroPreviewUrl = await loadImg(cfg.outro_image_path || globalDefaults.default_outro_image_path);
     customLtPreviewUrl = await loadImg(cfg.custom_speaker_lt_png || globalDefaults.default_speaker_lt_png_path);
+    activeCalloutCustomPngUrl = await loadImg(activePreviewCalloutCustomPath);
   }
 
   async function loadImg(p) {
@@ -160,6 +200,13 @@
     } catch {
       return '';
     }
+  }
+
+  async function focusCalloutPreview(co) {
+    activePreviewCalloutText = co.text || '';
+    activePreviewCalloutCustomPath = co.custom_png_path || '';
+    activeCalloutCustomPngUrl = await loadImg(activePreviewCalloutCustomPath);
+    previewMode = 'callout';
   }
 
   async function persist() {
@@ -195,16 +242,16 @@
         if (f) { cfg.intro_video_path = f; await persist(); }
       } else if (kind === 'thumb') {
         const f = await pickFile('Select Episode Thumbnail Image (16:9)', ['jpg', 'jpeg', 'png', 'webp']);
-        if (f) { cfg.thumbnail_image_path = f; await persist(); await refreshPreviews(); }
+        if (f) { cfg.thumbnail_image_path = f; await persist(); await refreshPreviews(); previewMode = 'thumbnail'; }
       } else if (kind === 'outro') {
         const f = await pickFile('Select Static Outro Card Image (16:9)', ['jpg', 'jpeg', 'png', 'webp']);
-        if (f) { cfg.outro_image_path = f; await persist(); await refreshPreviews(); }
+        if (f) { cfg.outro_image_path = f; await persist(); await refreshPreviews(); previewMode = 'outro'; }
       } else if (kind === 'music') {
         const f = await pickFile('Select Intro / Outro BG Music Track', ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac']);
         if (f) { cfg.bg_music_path = f; await persist(); }
       } else if (kind === 'speaker_lt') {
         const f = await pickFile('Select Custom Speaker Lower-Third PNG', ['png', 'svg']);
-        if (f) { cfg.custom_speaker_lt_png = f; await persist(); await refreshPreviews(); }
+        if (f) { cfg.custom_speaker_lt_png = f; await persist(); await refreshPreviews(); previewMode = 'speaker_lt'; }
       }
     } catch (err) {
       errorMsg = err.message || String(err);
@@ -216,11 +263,20 @@
       const f = await pickFile('Select Custom Centered Callout PNG', ['png', 'svg']);
       if (f) {
         cfg.callouts = cfg.callouts.map((c) => (c.id === calloutId ? { ...c, custom_png_path: f } : c));
+        const target = cfg.callouts.find((c) => c.id === calloutId);
         await persist();
+        if (target) await focusCalloutPreview(target);
       }
     } catch (err) {
       errorMsg = err.message || String(err);
     }
+  }
+
+  async function clearCalloutPng(calloutId) {
+    cfg.callouts = cfg.callouts.map((c) => (c.id === calloutId ? { ...c, custom_png_path: null } : c));
+    const target = cfg.callouts.find((c) => c.id === calloutId);
+    await persist();
+    if (target) await focusCalloutPreview(target);
   }
 
   async function handleDetectCallouts() {
@@ -230,7 +286,7 @@
       const detected = await detectCallouts(episodeId);
       cfg.callouts = detected;
       if (detected.length > 0) {
-        activePreviewCalloutText = detected[0].text;
+        await focusCalloutPreview(detected[0]);
       }
       onFinishingChange({ ...cfg });
     } catch (err) {
@@ -253,8 +309,8 @@
       enabled: true,
     };
     cfg.callouts = [...cfg.callouts, next].sort((a, b) => a.time_sec - b.time_sec);
-    activePreviewCalloutText = txt;
     await persist();
+    await focusCalloutPreview(next);
   }
 
   async function handleDeleteCallout(id) {
@@ -266,6 +322,7 @@
     try {
       const srcSec = await mapEditedToSource(episodeId, Number(editedSec) || 0);
       onPreviewTime(srcSec);
+      await grabEpisodeFrame(srcSec);
     } catch (err) {
       errorMsg = err.message || String(err);
     }
@@ -286,6 +343,22 @@
       errorMsg = err.message || String(err);
     } finally {
       isGeneratingKit = false;
+    }
+  }
+
+  async function handleRenderQuickPreview() {
+    isRenderingPreview = true;
+    errorMsg = '';
+    try {
+      await persist();
+      const res = await renderMasterPreview(episodeId, { loudnorm, punchInZoom });
+      previewVideoDur = res.duration_sec || 0;
+      previewVideoUrl = `http://127.0.0.1:${res.stream_port}/stream?path=${encodeURIComponent(res.preview_path)}&t=${Date.now()}`;
+      previewMode = 'video';
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    } finally {
+      isRenderingPreview = false;
     }
   }
 
@@ -359,6 +432,149 @@
     <div class="error-banner">⚠️ {errorMsg}</div>
   {/if}
 
+  <!-- LIVE 16:9 BROADCAST PREVIEW MONITOR (BEFORE FULL RENDER) -->
+  <div class="fin-card preview-monitor-card">
+    <div class="card-head">
+      <div class="preview-title-col">
+        <h3>📺 Live 16:9 Broadcast Preview (Check Everything Before Rendering)</h3>
+        <span class="mini-note">Inspect every overlay over your real episode frame, or render a fast ~15s video+music test clip.</span>
+      </div>
+      <div class="preview-actions-row">
+        <button
+          type="button"
+          class="btn-mini"
+          on:click={() => grabEpisodeFrame(currentTime > 0 ? currentTime : null)}
+          disabled={isLoadingFrame}
+          title="Capture the current video player frame as preview background"
+        >
+          {isLoadingFrame ? 'Grabbing...' : '📷 Grab Playhead Frame'}
+        </button>
+        <button
+          type="button"
+          class="btn-preview-clip"
+          on:click={handleRenderQuickPreview}
+          disabled={isRenderingPreview || isRenderingMaster}
+          title="Renders a fast ~15s 720p test MP4 with Intro + Thumbnail + Lower-Third + Callout + Outro + BG Music Fades"
+        >
+          {#if isRenderingPreview}
+            <span class="spinner"></span> Building ~15s Test Video...
+          {:else}
+            ⚡ Render ~15s Video &amp; Audio Preview
+          {/if}
+        </button>
+      </div>
+    </div>
+
+    <!-- Scene Switcher Tabs -->
+    <div class="preview-scene-tabs">
+      <button type="button" class="scene-tab" class:active={previewMode === 'thumbnail'} on:click={() => (previewMode = 'thumbnail')}>
+        1. Thumbnail Card ({cfg.thumbnail_hold_sec}s)
+      </button>
+      <button type="button" class="scene-tab" class:active={previewMode === 'speaker_lt'} on:click={() => (previewMode = 'speaker_lt')}>
+        2. Speaker Lower-Third
+      </button>
+      <button type="button" class="scene-tab" class:active={previewMode === 'callout'} on:click={() => (previewMode = 'callout')}>
+        3. Centered Callout Banner
+      </button>
+      <button type="button" class="scene-tab" class:active={previewMode === 'outro'} on:click={() => (previewMode = 'outro')}>
+        4. Static Outro ({cfg.outro_hold_sec}s)
+      </button>
+      {#if previewVideoUrl}
+        <button type="button" class="scene-tab video-ready" class:active={previewMode === 'video'} on:click={() => (previewMode = 'video')}>
+          ▶️ Play Rendered Sample ({previewVideoDur.toFixed(0)}s)
+        </button>
+      {/if}
+    </div>
+
+    <!-- 16:9 Stage Canvas -->
+    <div class="broadcast-stage-169">
+      {#if previewMode === 'video' && previewVideoUrl}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video
+          src={previewVideoUrl}
+          controls
+          autoplay
+          class="stage-video-player"
+        ></video>
+      {:else if previewMode === 'thumbnail'}
+        {#if thumbPreviewUrl}
+          <img src={thumbPreviewUrl} alt="Episode Thumbnail Preview" class="stage-bg-img contain" />
+        {:else}
+          <div class="stage-empty">
+            <span>No Episode Thumbnail selected yet — pick one in Step 2 below to preview how it appears before the opening prayer.</span>
+          </div>
+        {/if}
+      {:else if previewMode === 'outro'}
+        {#if outroPreviewUrl}
+          <img src={outroPreviewUrl} alt="Static Outro Preview" class="stage-bg-img contain" />
+        {:else}
+          <div class="stage-empty">
+            <span>No Static Outro Card selected yet — set your default in ⚙️ Settings or pick one in Step 4 below.</span>
+          </div>
+        {/if}
+      {:else}
+        <!-- Real Extracted Episode Frame + Exact 1920x1080 SVG Composite Overlay -->
+        {#if episodeFrameUrl}
+          <img src={episodeFrameUrl} alt="Episode video frame" class="stage-bg-img" />
+        {:else}
+          <div class="stage-empty"><span>Loading episode video frame...</span></div>
+        {/if}
+
+        {#if previewMode === 'speaker_lt' && cfg.show_speaker_lower_third}
+          <svg class="stage-overlay-svg" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid meet">
+            {#if customLtPreviewUrl}
+              <image href={customLtPreviewUrl} x="78" y="825" width="1140" height="195" preserveAspectRatio="xMinYMid meet" />
+            {:else}
+              <g transform="translate(84, 842) scale(1.25)">
+                <image href={blankSpeakerLtUrl} x="0" y="0" width="768" height="144" />
+                <text
+                  x="176"
+                  y="68"
+                  font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+                  font-size={speakerNameFs}
+                  font-weight="700"
+                  fill="#0A0A0A"
+                  letter-spacing="0.5"
+                >{displaySpeakerName}</text>
+                <text
+                  x="176"
+                  y="130"
+                  font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+                  font-size={speakerRoleFs}
+                  font-weight="600"
+                  fill="#FFFFFF"
+                  letter-spacing="4.0"
+                >{displaySpeakerRole}</text>
+              </g>
+            {/if}
+          </svg>
+        {:else if previewMode === 'speaker_lt' && !cfg.show_speaker_lower_third}
+          <div class="stage-pill-badge">Speaker Lower-Third is Disabled</div>
+        {:else if previewMode === 'callout'}
+          <svg class="stage-overlay-svg" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid meet">
+            {#if activeCalloutCustomPngUrl}
+              <image href={activeCalloutCustomPngUrl} x="240" y="845" width="1440" height="175" preserveAspectRatio="xMidYMid meet" />
+            {:else}
+              <g transform="translate(393.75, 866) scale(1.25)">
+                <image href={blankCalloutUrl} x="0" y="0" width="906" height="120" />
+                <text
+                  x="453"
+                  y="49"
+                  text-anchor="middle"
+                  font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+                  font-size={calloutFs}
+                  font-weight="700"
+                  fill="#0A0A0A"
+                  letter-spacing="0.4"
+                >{displayCalloutText}</text>
+              </g>
+            {/if}
+          </svg>
+        {/if}
+      {/if}
+    </div>
+  </div>
+
   <!-- 1. ASSEMBLY SEQUENCE STRIP -->
   <div class="fin-card">
     <div class="card-head">
@@ -387,7 +603,9 @@
         <div class="slot-badge">STEP 2 • BEFORE PRAYER</div>
         <div class="slot-title">Episode Thumbnail Card</div>
         {#if thumbPreviewUrl}
-          <img src={thumbPreviewUrl} alt="Thumbnail preview" class="slot-thumb" />
+          <button type="button" class="slot-thumb-btn" on:click={() => (previewMode = 'thumbnail')} title="Inspect Thumbnail on 16:9 monitor">
+            <img src={thumbPreviewUrl} alt="Thumbnail preview" class="slot-thumb" />
+          </button>
         {:else}
           <div class="slot-file font-mono">Not attached yet</div>
         {/if}
@@ -417,7 +635,9 @@
         <div class="slot-badge">STEP 4 • OUTRO</div>
         <div class="slot-title">Static Outro Card</div>
         {#if outroPreviewUrl}
-          <img src={outroPreviewUrl} alt="Outro card preview" class="slot-thumb" />
+          <button type="button" class="slot-thumb-btn" on:click={() => (previewMode = 'outro')} title="Inspect Outro on 16:9 monitor">
+            <img src={outroPreviewUrl} alt="Outro card preview" class="slot-thumb" />
+          </button>
         {:else}
           <div class="slot-file font-mono">{effectiveOutro ? baseName(effectiveOutro) : 'Set in Settings or pick here'}</div>
         {/if}
@@ -462,9 +682,9 @@
     </div>
   </div>
 
-  <!-- 2. GRAPHICS OVERLAYS: SPEAKER LOWER-THIRD & CENTERED CALLOUTS -->
+  <!-- 2. GRAPHICS OVERLAYS: OFFICIAL BLANK TEMPLATES + CUSTOM PNG OVERRIDES -->
   <div class="overlays-grid">
-    <!-- Left: Speaker Lower-Third (Attachment 1 Style) -->
+    <!-- Left: Speaker Lower-Third (Official Blank PNG Template + Override) -->
     <div class="fin-card">
       <div class="card-head">
         <h3>2. Convener Speaker Lower-Third</h3>
@@ -474,29 +694,56 @@
         </label>
       </div>
 
-      <!-- Live Gold & Green Lower-Third Preview -->
-      <div class="lt-preview-stage">
+      <!-- Exact Official Blank Template Preview -->
+      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+      <div class="lt-preview-stage" on:click={() => (previewMode = 'speaker_lt')} title="Click to preview on 16:9 monitor above">
         {#if customLtPreviewUrl}
           <img src={customLtPreviewUrl} alt="Custom Speaker Lower Third" class="custom-ov-img" />
         {:else}
-          <div class="gfg-lt-mock">
-            <div class="lt-circle">🌳</div>
-            <div class="lt-bars">
-              <div class="lt-name-bar">{cfg.speaker_name || 'Joseph Mayaki'}</div>
-              <div class="lt-role-pill">{(cfg.speaker_role || 'CONVENER').toUpperCase()}</div>
-            </div>
-          </div>
+          <svg viewBox="0 0 768 144" class="template-svg-preview">
+            <image href={blankSpeakerLtUrl} x="0" y="0" width="768" height="144" />
+            <text
+              x="176"
+              y="68"
+              font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+              font-size={speakerNameFs}
+              font-weight="700"
+              fill="#0A0A0A"
+              letter-spacing="0.5"
+            >{displaySpeakerName}</text>
+            <text
+              x="176"
+              y="130"
+              font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+              font-size={speakerRoleFs}
+              font-weight="600"
+              fill="#FFFFFF"
+              letter-spacing="4.0"
+            >{displaySpeakerRole}</text>
+          </svg>
         {/if}
       </div>
 
       <div class="form-2col">
         <label class="field">
           <span>Speaker Name</span>
-          <input type="text" placeholder="Joseph Mayaki" bind:value={cfg.speaker_name} on:blur={persist} />
+          <input
+            type="text"
+            placeholder="Joseph Mayaki"
+            bind:value={cfg.speaker_name}
+            on:focus={() => (previewMode = 'speaker_lt')}
+            on:blur={persist}
+          />
         </label>
         <label class="field">
           <span>Role / Title</span>
-          <input type="text" placeholder="CONVENER" bind:value={cfg.speaker_role} on:blur={persist} />
+          <input
+            type="text"
+            placeholder="CONVENER"
+            bind:value={cfg.speaker_role}
+            on:focus={() => (previewMode = 'speaker_lt')}
+            on:blur={persist}
+          />
         </label>
         <label class="field">
           <span>Appear at (sec into teaching)</span>
@@ -511,15 +758,15 @@
       <div class="custom-png-row">
         <button type="button" class="btn-mini" on:click={() => pickAsset('speaker_lt')}>🖼️ Custom PNG Override</button>
         {#if cfg.custom_speaker_lt_png}
-          <button type="button" class="btn-clear" on:click={async () => { cfg.custom_speaker_lt_png = null; await persist(); await refreshPreviews(); }}>Use Built-in GFG Design</button>
+          <button type="button" class="btn-clear" on:click={async () => { cfg.custom_speaker_lt_png = null; await persist(); await refreshPreviews(); }}>Use Official GFG Template</button>
         {/if}
         <span class="font-mono mini-path">
-          {effectiveSpeakerLtPng ? baseName(effectiveSpeakerLtPng) : 'Built-in GFG gold & green template'}
+          {effectiveSpeakerLtPng ? `Override: ${baseName(effectiveSpeakerLtPng)}` : 'Official GFG blank template'}
         </span>
       </div>
     </div>
 
-    <!-- Right: Centered Info / Link Callout Banners (Attachment 3 Style) -->
+    <!-- Right: Centered Info / Link Callout Banners (Official Blank PNG Template + Override) -->
     <div class="fin-card">
       <div class="card-head">
         <h3>3. Centered Info / Link Callout Banners ({cfg.callouts.length})</h3>
@@ -532,12 +779,26 @@
         </button>
       </div>
 
-      <!-- Live Gold & Green Centered Banner Preview -->
-      <div class="lt-preview-stage centered">
-        <div class="gfg-callout-mock">
-          <div class="co-banner">{activePreviewCalloutText || 'godfirstgeneration.org/community'}</div>
-          <div class="co-tab"></div>
-        </div>
+      <!-- Exact Official Blank Template Preview -->
+      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+      <div class="lt-preview-stage centered" on:click={() => (previewMode = 'callout')} title="Click to preview on 16:9 monitor above">
+        {#if activeCalloutCustomPngUrl}
+          <img src={activeCalloutCustomPngUrl} alt="Custom Callout Banner" class="custom-ov-img" />
+        {:else}
+          <svg viewBox="0 0 906 120" class="template-svg-preview callout-svg">
+            <image href={blankCalloutUrl} x="0" y="0" width="906" height="120" />
+            <text
+              x="453"
+              y="49"
+              text-anchor="middle"
+              font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+              font-size={calloutFs}
+              font-weight="700"
+              fill="#0A0A0A"
+              letter-spacing="0.4"
+            >{displayCalloutText}</text>
+          </svg>
+        {/if}
       </div>
 
       <!-- Quick Add Callout Row -->
@@ -546,7 +807,7 @@
           type="text"
           placeholder="e.g. godfirstgeneration.org/community"
           bind:value={newCalloutText}
-          on:input={() => (activePreviewCalloutText = newCalloutText)}
+          on:input={() => { activePreviewCalloutText = newCalloutText; activeCalloutCustomPngUrl = ''; previewMode = 'callout'; }}
           class="co-text-input"
         />
         <input type="number" min="0" step="1" bind:value={newCalloutTime} title="Edited timeline seconds" class="co-num" />
@@ -573,7 +834,8 @@
               <input
                 type="text"
                 bind:value={co.text}
-                on:focus={() => (activePreviewCalloutText = co.text)}
+                on:focus={() => focusCalloutPreview(co)}
+                on:input={() => (activePreviewCalloutText = co.text)}
                 on:blur={persist}
                 class="co-item-text"
               />
@@ -596,8 +858,17 @@
                 class="co-num-sm"
                 title="Duration (sec)"
               />
-              <button type="button" class="btn-icon" on:click={() => handleJumpToEditedTime(co.time_sec)} title="Preview moment in player">▶</button>
-              <button type="button" class="btn-icon" on:click={() => pickCalloutPng(co.id)} title={co.custom_png_path ? `Custom PNG: ${baseName(co.custom_png_path)}` : 'Optional custom PNG'}>🖼️</button>
+              <button type="button" class="btn-icon" on:click={async () => { await focusCalloutPreview(co); await handleJumpToEditedTime(co.time_sec); }} title="Preview moment & frame">▶</button>
+              <button
+                type="button"
+                class="btn-icon"
+                class:override-active={Boolean(co.custom_png_path)}
+                on:click={() => pickCalloutPng(co.id)}
+                title={co.custom_png_path ? `Custom PNG: ${baseName(co.custom_png_path)}` : 'Optional custom PNG override'}
+              >🖼️</button>
+              {#if co.custom_png_path}
+                <button type="button" class="btn-icon" on:click={() => clearCalloutPng(co.id)} title="Revert to official GFG blank template">↺</button>
+              {/if}
               <button type="button" class="btn-icon danger" on:click={() => handleDeleteCallout(co.id)} title="Remove callout">🗑</button>
             </div>
           {/each}
@@ -801,6 +1072,142 @@
     color: var(--text-primary);
   }
 
+  .preview-title-col {
+    display: flex;
+    flex-direction: column;
+    gap: 0.18rem;
+  }
+
+  .preview-actions-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .btn-preview-clip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    background: linear-gradient(135deg, #0284c7, #2563eb);
+    color: #fff;
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 0.42rem 0.85rem;
+    font-size: 0.78rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .btn-preview-clip:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .preview-scene-tabs {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+
+  .scene-tab {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    border-radius: var(--radius-sm);
+    padding: 0.34rem 0.72rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .scene-tab.active {
+    background: rgba(34, 197, 94, 0.18);
+    border-color: #22c55e;
+    color: #86efac;
+  }
+
+  .scene-tab.video-ready {
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #7dd3fc;
+  }
+
+  .scene-tab.video-ready.active {
+    background: rgba(2, 132, 199, 0.25);
+    border-color: #38bdf8;
+    color: #e0f2fe;
+  }
+
+  .broadcast-stage-169 {
+    position: relative;
+    width: 100%;
+    max-width: 820px;
+    margin: 0 auto;
+    aspect-ratio: 16 / 9;
+    background: #070b14;
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+
+  .stage-bg-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .stage-bg-img.contain {
+    object-fit: contain;
+    background: #000;
+  }
+
+  .stage-overlay-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .stage-video-player {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    background: #000;
+  }
+
+  .stage-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 1.5rem;
+    color: var(--text-muted);
+    font-size: 0.84rem;
+  }
+
+  .stage-pill-badge {
+    position: absolute;
+    bottom: 18px;
+    left: 18px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    color: #cbd5e1;
+    padding: 0.35rem 0.7rem;
+    border-radius: 6px;
+    font-size: 0.75rem;
+    z-index: 3;
+  }
+
   .mini-note {
     font-size: 0.74rem;
     color: var(--text-muted);
@@ -870,12 +1277,22 @@
     text-overflow: ellipsis;
   }
 
+  .slot-thumb-btn {
+    padding: 0;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    width: 100%;
+    display: block;
+  }
+
   .slot-thumb {
     width: 100%;
     aspect-ratio: 16 / 9;
     object-fit: cover;
     border-radius: 4px;
     border: 1px solid rgba(255, 255, 255, 0.12);
+    display: block;
   }
 
   .slot-actions,
@@ -969,105 +1386,32 @@
     background: linear-gradient(135deg, #0b1220, #16233b);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-sm);
-    padding: 0.9rem 1rem;
-    min-height: 76px;
+    padding: 0.75rem 0.9rem;
+    min-height: 82px;
     display: flex;
     align-items: center;
+    cursor: pointer;
   }
 
   .lt-preview-stage.centered {
     justify-content: center;
   }
 
+  .template-svg-preview {
+    width: 100%;
+    max-width: 390px;
+    height: auto;
+    display: block;
+  }
+
+  .template-svg-preview.callout-svg {
+    max-width: 440px;
+  }
+
   .custom-ov-img {
-    max-height: 62px;
+    max-height: 68px;
     max-width: 100%;
     object-fit: contain;
-  }
-
-  .gfg-lt-mock {
-    display: flex;
-    align-items: center;
-    gap: 0;
-  }
-
-  .lt-circle {
-    width: 48px;
-    height: 48px;
-    border-radius: 50%;
-    background: #185a2a;
-    border: 4px solid #c59d47;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 1.25rem;
-    z-index: 2;
-    flex-shrink: 0;
-  }
-
-  .lt-bars {
-    margin-left: -12px;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .lt-name-bar {
-    background: #ffffff;
-    color: #111111;
-    font-weight: 800;
-    font-size: 0.9rem;
-    padding: 0.3rem 1.8rem 0.3rem 1.15rem;
-    border-top: 3px solid #c59d47;
-    border-right: 6px solid #c59d47;
-    border-bottom: 3px solid #7d5e20;
-    border-bottom-right-radius: 26px;
-    box-shadow: inset 0 -3px 0 #c89f48;
-  }
-
-  .lt-role-pill {
-    align-self: flex-start;
-    background: #185a2a;
-    color: #ffffff;
-    font-size: 0.62rem;
-    font-weight: 700;
-    letter-spacing: 0.2em;
-    padding: 0.16rem 1.1rem 0.16rem 1.15rem;
-    border-right: 4px solid #c59d47;
-    border-bottom-right-radius: 14px;
-    border-top: 2px solid #111111;
-  }
-
-  .gfg-callout-mock {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-  }
-
-  .co-banner {
-    background: #ffffff;
-    color: #111111;
-    font-weight: 800;
-    font-size: 0.84rem;
-    padding: 0.38rem 1.8rem;
-    border-top: 3px solid #c59d47;
-    border-left: 6px solid #c59d47;
-    border-right: 6px solid #c59d47;
-    border-bottom: 3px solid #7d5e20;
-    border-bottom-left-radius: 26px;
-    border-bottom-right-radius: 26px;
-    box-shadow: inset 0 -3px 0 #c89f48;
-  }
-
-  .co-tab {
-    width: 110px;
-    height: 13px;
-    background: #185a2a;
-    border-left: 4px solid #c59d47;
-    border-right: 4px solid #c59d47;
-    border-bottom: 3px solid #c59d47;
-    border-top: 2px solid #111111;
-    border-bottom-left-radius: 12px;
-    border-bottom-right-radius: 12px;
   }
 
   .form-2col {
@@ -1300,6 +1644,11 @@
     padding: 0.22rem 0.42rem;
     font-size: 0.72rem;
     cursor: pointer;
+  }
+
+  .btn-icon.override-active {
+    border-color: #22c55e;
+    background: rgba(34, 197, 94, 0.18);
   }
 
   .btn-icon.danger {

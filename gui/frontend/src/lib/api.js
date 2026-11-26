@@ -280,6 +280,15 @@ export async function renderMasterEpisode(episodeId, options = {}) {
   });
 }
 
+export async function renderMasterPreview(episodeId, options = {}) {
+  await logToTerminal('INFO', `Rendering fast ~15s Finishing Preview sample for episode #${episodeId}`, 'MASTER');
+  return invokeTauri('render_master_preview', {
+    episodeId: Number(episodeId),
+    loudnorm: options.loudnorm !== undefined ? Boolean(options.loudnorm) : true,
+    punchInZoom: options.punchInZoom !== undefined ? Boolean(options.punchInZoom) : true,
+  });
+}
+
 export async function listenTauriEvent(eventName, handler) {
   if (typeof window === 'undefined') return () => {};
   const listen = window.__TAURI__?.event?.listen;
