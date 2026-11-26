@@ -188,6 +188,117 @@ pub struct ShortClip {
     pub selected: bool,
 }
 
+fn default_callout_duration() -> f64 {
+    6.0
+}
+
+fn default_thumbnail_hold_sec() -> f64 {
+    3.0
+}
+
+fn default_outro_hold_sec() -> f64 {
+    6.0
+}
+
+fn default_bg_music_volume_db() -> f64 {
+    -16.0
+}
+
+fn default_lt_start_sec() -> f64 {
+    4.0
+}
+
+fn default_lt_duration_sec() -> f64 {
+    7.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InfoCallout {
+    pub id: usize,
+    /// Edited-timeline timestamp (seconds from start of cleaned teaching, before intro/thumbnail offset)
+    pub time_sec: f64,
+    #[serde(default = "default_callout_duration")]
+    pub duration_sec: f64,
+    /// Displayed text or URL inside the centered gold-and-green GFG banner (e.g., "godfirstgeneration.org/community")
+    pub text: String,
+    /// Optional custom transparent PNG path overriding the built-in GFG centered banner
+    #[serde(default)]
+    pub custom_png_path: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EpisodeFinishingConfig {
+    /// Optional intro video (.mp4/.mov) — falls back to AppSettings.default_intro_video_path
+    #[serde(default)]
+    pub intro_video_path: Option<String>,
+    /// Optional episode thumbnail image (.jpg/.png) held right after intro, before opening prayer
+    #[serde(default)]
+    pub thumbnail_image_path: Option<String>,
+    #[serde(default = "default_thumbnail_hold_sec")]
+    pub thumbnail_hold_sec: f64,
+    /// Optional static outro card image (.jpg/.png) — falls back to AppSettings.default_outro_image_path
+    #[serde(default)]
+    pub outro_image_path: Option<String>,
+    #[serde(default = "default_outro_hold_sec")]
+    pub outro_hold_sec: f64,
+    /// Optional intro/outro background music file — falls back to AppSettings.default_bg_music_path
+    #[serde(default)]
+    pub bg_music_path: Option<String>,
+    #[serde(default = "default_bg_music_volume_db")]
+    pub bg_music_volume_db: f64,
+    /// Speaker lower-third overlay (gold-and-green GFG style or custom PNG)
+    #[serde(default = "default_true")]
+    pub show_speaker_lower_third: bool,
+    #[serde(default)]
+    pub speaker_name: String,
+    #[serde(default)]
+    pub speaker_role: String,
+    #[serde(default = "default_lt_start_sec")]
+    pub speaker_lt_start_sec: f64,
+    #[serde(default = "default_lt_duration_sec")]
+    pub speaker_lt_duration_sec: f64,
+    #[serde(default)]
+    pub custom_speaker_lt_png: Option<String>,
+    /// Centered info / link callout banners placed on the edited timeline
+    #[serde(default)]
+    pub callouts: Vec<InfoCallout>,
+    /// Ready-to-publish YouTube SEO metadata
+    #[serde(default)]
+    pub youtube_title: String,
+    #[serde(default)]
+    pub youtube_description: String,
+    #[serde(default)]
+    pub youtube_tags: Vec<String>,
+}
+
+impl Default for EpisodeFinishingConfig {
+    fn default() -> Self {
+        Self {
+            intro_video_path: None,
+            thumbnail_image_path: None,
+            thumbnail_hold_sec: default_thumbnail_hold_sec(),
+            outro_image_path: None,
+            outro_hold_sec: default_outro_hold_sec(),
+            bg_music_path: None,
+            bg_music_volume_db: default_bg_music_volume_db(),
+            show_speaker_lower_third: true,
+            speaker_name: String::new(),
+            speaker_role: "CONVENER".to_string(),
+            speaker_lt_start_sec: default_lt_start_sec(),
+            speaker_lt_duration_sec: default_lt_duration_sec(),
+            custom_speaker_lt_png: None,
+            callouts: Vec::new(),
+            youtube_title: String::new(),
+            youtube_description: String::new(),
+            youtube_tags: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EpisodeReviewState {
     pub episode_id: usize,
@@ -212,6 +323,8 @@ pub struct EpisodeReviewState {
     pub shorts: Vec<ShortClip>,
     #[serde(default)]
     pub short_crop: Option<CropRect>,
+    #[serde(default)]
+    pub finishing: EpisodeFinishingConfig,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]

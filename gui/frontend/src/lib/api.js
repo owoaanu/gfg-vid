@@ -248,6 +248,38 @@ export async function renderShorts(episodeId, options = {}) {
   });
 }
 
+export async function saveFinishingConfig(episodeId, finishing) {
+  return invokeTauri('save_finishing_config', {
+    episodeId: Number(episodeId),
+    finishing,
+  });
+}
+
+export async function detectCallouts(episodeId) {
+  await logToTerminal('INFO', `Auto-detecting on-screen link/resource callouts for episode #${episodeId}`, 'FINISHING');
+  return invokeTauri('detect_callouts', {
+    episodeId: Number(episodeId),
+  });
+}
+
+export async function generateYoutubeKit(episodeId) {
+  await logToTerminal('INFO', `Generating YouTube Title, Description & Tags for episode #${episodeId}`, 'FINISHING');
+  return invokeTauri('generate_youtube_kit', {
+    episodeId: Number(episodeId),
+  });
+}
+
+export async function renderMasterEpisode(episodeId, options = {}) {
+  await logToTerminal('INFO', `Starting Complete YouTube Master render for episode #${episodeId} (${options.quality || 'youtube_1440p'})`, 'MASTER');
+  return invokeTauri('render_master_episode', {
+    episodeId: Number(episodeId),
+    quality: options.quality || 'youtube_1440p',
+    loudnorm: options.loudnorm !== undefined ? Boolean(options.loudnorm) : true,
+    punchInZoom: options.punchInZoom !== undefined ? Boolean(options.punchInZoom) : true,
+    burnSubtitles: options.burnSubtitles !== undefined ? Boolean(options.burnSubtitles) : false,
+  });
+}
+
 export async function listenTauriEvent(eventName, handler) {
   if (typeof window === 'undefined') return () => {};
   const listen = window.__TAURI__?.event?.listen;

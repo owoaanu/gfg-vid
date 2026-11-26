@@ -332,6 +332,7 @@ mod tests {
             speakers: vec![],
             shorts: vec![],
             short_crop: None,
+            finishing: Default::default(),
             summary: "".into(),
             is_finalized: false,
             updated_at: "".into(),

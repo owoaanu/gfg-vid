@@ -3,29 +3,35 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
-use gfg_core::assets::{AssetGenerator, BrandedCardConfig};
+use gfg_core::assets::{
+    render_custom_overlay_png, render_gfg_callout_banner_png, render_gfg_speaker_lower_third_png,
+    AssetGenerator, BrandedCardConfig, OverlayPlacement,
+};
 use gfg_core::audio::AudioAnalyzer;
 use gfg_core::config::ConfigManager;
 use gfg_core::gemini::{
-    GeminiAnalyzer, DEFAULT_GEMINI_MODEL, PROFILE_GFG_CONVENER_PRAYER,
+    detect_callouts_with_gemini, generate_youtube_kit_with_gemini, GeminiAnalyzer,
+    YouTubePublishingKit, DEFAULT_GEMINI_MODEL, PROFILE_GFG_CONVENER_PRAYER,
 };
 use gfg_core::media::{
     extract_preview_frame_data_url, extract_waveform_peaks, probe_media,
     read_image_file_as_data_url, resolve_ffmpeg_bin, resolve_ffprobe_bin, MediaInfo, WaveformData,
 };
 use gfg_core::models::{
-    CropRect, CutCategory, CutSegment, EpisodeReviewState, ReviewMetrics, SeriesConfig, ShortClip,
-    SpeakerIntro, YouTubeChapter,
+    CropRect, CutCategory, CutSegment, EpisodeFinishingConfig, EpisodeReviewState, InfoCallout,
+    ReviewMetrics, SeriesConfig, ShortClip, SpeakerIntro, YouTubeChapter,
 };
 use gfg_core::packager::ProjectPackager;
-use gfg_core::render::{FFmpegRenderer, RenderOptions};
+use gfg_core::render::{
+    FFmpegRenderer, MasterOverlaySpec, MasterQuality, MasterRenderPlan, RenderOptions,
+};
 use gfg_core::shorts::{
     detect_shorts_with_gemini, map_edited_time_to_source, render_short_clip, RenderedShort,
     ShortLayout, ShortRenderConfig, SubtitleStyle,
 };
 use gfg_core::state::StateStore;
 use gfg_core::timeline::{
-    calculate_keep_ranges, format_ass, format_srt, retime_chapters_to_timeline,
+    calculate_keep_ranges, format_ass, format_srt, format_vtt, retime_chapters_to_timeline,
     retime_cues_to_timeline,
 };
 use gfg_core::transcribe::{load_word_timings_for_vtt, GroqTranscriber};
@@ -973,6 +979,481 @@ pub async fn render_shorts(
 }
 
 #[derive(Serialize)]
+pub struct MasterRenderResponse {
+    pub output_path: String,
+    pub output_dir: String,
+    pub subtitle_srt_path: Option<String>,
+    pub chapters_path: Option<String>,
+    pub publishing_kit_path: Option<String>,
+    pub duration_sec: f64,
+    pub content_offset_sec: f64,
+    pub overlays_applied: usize,
+}
+
+fn non_empty_path(ep_val: &Option<String>, global_val: &str) -> Option<PathBuf> {
+    let raw = ep_val
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let g = global_val.trim();
+            if g.is_empty() { None } else { Some(g) }
+        })?;
+    let p = PathBuf::from(raw);
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Computes exact `intro_dur + thumbnail_hold_sec` offset in seconds before the Convener's opening prayer.
+async fn compute_master_content_offset(
+    finishing: &EpisodeFinishingConfig,
+    app_settings: &AppSettings,
+) -> (f64, f64, f64) {
+    let intro_dur = if let Some(intro_p) = non_empty_path(
+        &finishing.intro_video_path,
+        &app_settings.default_intro_video_path,
+    ) {
+        probe_media(&intro_p)
+            .await
+            .map(|m| m.duration_sec.max(0.5))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let thumb_dur = if finishing
+        .thumbnail_image_path
+        .as_deref()
+        .map(|s| !s.trim().is_empty() && Path::new(s.trim()).exists())
+        .unwrap_or(false)
+        && finishing.thumbnail_hold_sec > 0.1
+    {
+        finishing.thumbnail_hold_sec.clamp(0.5, 15.0)
+    } else {
+        0.0
+    };
+    (intro_dur, thumb_dur, intro_dur + thumb_dur)
+}
+
+fn shift_chapters_for_master(
+    chapters: &[YouTubeChapter],
+    keeps: &[(f64, f64)],
+    content_offset_sec: f64,
+) -> Vec<YouTubeChapter> {
+    let retimed = retime_chapters_to_timeline(chapters, keeps);
+    let mut shifted = Vec::new();
+    if content_offset_sec >= 0.5 {
+        shifted.push(YouTubeChapter {
+            time_str: "00:00".to_string(),
+            seconds: 0.0,
+            title: "Intro".to_string(),
+        });
+    }
+    for ch in retimed {
+        let s = ((ch.seconds + content_offset_sec) * 1000.0).round() / 1000.0;
+        let ts = if s >= 3600.0 {
+            seconds_to_timestamp(s, false)
+        } else {
+            let total_s = s.round() as u64;
+            format!("{:02}:{:02}", total_s / 60, total_s % 60)
+        };
+        shifted.push(YouTubeChapter {
+            time_str: ts,
+            seconds: s,
+            title: ch.title,
+        });
+    }
+    if shifted.is_empty() {
+        shifted.push(YouTubeChapter {
+            time_str: "00:00".to_string(),
+            seconds: 0.0,
+            title: "Opening Prayer & Teaching".to_string(),
+        });
+    }
+    shifted
+}
+
+#[tauri::command]
+pub fn save_finishing_config(
+    episode_id: usize,
+    mut finishing: EpisodeFinishingConfig,
+) -> Result<EpisodeFinishingConfig, String> {
+    let store = StateStore::default();
+    let mut state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    for (idx, c) in finishing.callouts.iter_mut().enumerate() {
+        c.id = idx + 1;
+        c.time_sec = c.time_sec.max(0.0);
+        c.duration_sec = c.duration_sec.clamp(2.0, 20.0);
+    }
+    state.finishing = finishing.clone();
+    store.save_state(&mut state).map_err(|e| e.to_string())?;
+    Ok(finishing)
+}
+
+#[tauri::command]
+pub async fn detect_callouts(episode_id: usize) -> Result<Vec<InfoCallout>, String> {
+    let store = StateStore::default();
+    let mut state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    if state.vtt_file.is_empty() || !Path::new(&state.vtt_file).exists() {
+        return Err("Transcript (.vtt) not found for this episode.".to_string());
+    }
+
+    let raw_cues = parse_vtt_file(&state.vtt_file).map_err(|e| e.to_string())?;
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+    let retimed_cues = retime_cues_to_timeline(&raw_cues, &keeps);
+
+    let app_settings = get_app_settings().unwrap_or_default();
+    let gemini_key = if !app_settings.gemini_api_key.trim().is_empty() {
+        app_settings.gemini_api_key.trim().to_string()
+    } else {
+        std::env::var("GEMINI_API_KEY").unwrap_or_default()
+    };
+
+    let callouts = detect_callouts_with_gemini(
+        &gemini_key,
+        Some(app_settings.gemini_model.as_str()),
+        &retimed_cues,
+        &state.title,
+        &app_settings.org_website_domain,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    state.finishing.callouts = callouts.clone();
+    store.save_state(&mut state).map_err(|e| e.to_string())?;
+    Ok(callouts)
+}
+
+#[tauri::command]
+pub async fn generate_youtube_kit(episode_id: usize) -> Result<YouTubePublishingKit, String> {
+    let store = StateStore::default();
+    let mut state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let app_settings = get_app_settings().unwrap_or_default();
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+    let retimed_cues = if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
+        parse_vtt_file(&state.vtt_file)
+            .map(|c| retime_cues_to_timeline(&c, &keeps))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let (_, _, content_offset) = compute_master_content_offset(&state.finishing, &app_settings).await;
+    let shifted_chapters = shift_chapters_for_master(&state.chapters, &keeps, content_offset);
+
+    let gemini_key = if !app_settings.gemini_api_key.trim().is_empty() {
+        app_settings.gemini_api_key.trim().to_string()
+    } else {
+        std::env::var("GEMINI_API_KEY").unwrap_or_default()
+    };
+
+    let kit = generate_youtube_kit_with_gemini(
+        &gemini_key,
+        Some(app_settings.gemini_model.as_str()),
+        &retimed_cues,
+        episode_id,
+        &state.title,
+        &state.series_name,
+        &app_settings.series_hashtag,
+        &shifted_chapters,
+        &app_settings.org_website_domain,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    state.finishing.youtube_title = kit.title.clone();
+    state.finishing.youtube_description = kit.description.clone();
+    state.finishing.youtube_tags = kit.tags.clone();
+    store.save_state(&mut state).map_err(|e| e.to_string())?;
+    Ok(kit)
+}
+
+#[tauri::command]
+pub async fn render_master_episode(
+    app: tauri::AppHandle,
+    episode_id: usize,
+    quality: Option<String>,
+    loudnorm: Option<bool>,
+    punch_in_zoom: Option<bool>,
+    burn_subtitles: Option<bool>,
+) -> Result<MasterRenderResponse, String> {
+    let store = StateStore::default();
+    let state = store
+        .load_state(episode_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Episode {} not found", episode_id))?;
+
+    let app_settings = get_app_settings().unwrap_or_default();
+    let v_path = resolve_media(&state.video_file);
+    let resolved_media = fs::canonicalize(&v_path).unwrap_or(v_path);
+    if !resolved_media.exists() {
+        return Err(format!("Source media not found: {:?}", resolved_media));
+    }
+
+    let media_info = probe_media(&resolved_media).await.unwrap_or_default();
+    let finishing = &state.finishing;
+
+    let out_root = PathBuf::from(if !app_settings.output_dir.trim().is_empty() {
+        app_settings.output_dir.clone()
+    } else {
+        "output".to_string()
+    });
+    let master_dir = out_root.join(format!("episode_{:02}_master", episode_id));
+    let overlays_dir = master_dir.join("_overlays");
+    fs::create_dir_all(&overlays_dir).map_err(|e| e.to_string())?;
+
+    let intro_path = non_empty_path(
+        &finishing.intro_video_path,
+        &app_settings.default_intro_video_path,
+    );
+    let thumb_path = finishing
+        .thumbnail_image_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).exists())
+        .map(PathBuf::from);
+    let outro_path = non_empty_path(
+        &finishing.outro_image_path,
+        &app_settings.default_outro_image_path,
+    );
+    let bg_music_path = non_empty_path(
+        &finishing.bg_music_path,
+        &app_settings.default_bg_music_path,
+    );
+
+    let (_, _, content_offset) = compute_master_content_offset(finishing, &app_settings).await;
+
+    // Generate or position Speaker Lower-Third + Centered Info Callout transparent 1920x1080 PNGs
+    let mut overlays: Vec<MasterOverlaySpec> = Vec::new();
+    if finishing.show_speaker_lower_third {
+        let lt_out = overlays_dir.join("speaker_lower_third.png");
+        let custom_lt = non_empty_path(
+            &finishing.custom_speaker_lt_png,
+            &app_settings.default_speaker_lt_png_path,
+        );
+        let rendered_ok = if let Some(ref cp) = custom_lt {
+            render_custom_overlay_png(
+                cp.to_str().unwrap_or_default(),
+                OverlayPlacement::SpeakerLowerLeft,
+                &lt_out,
+            )
+            .is_ok()
+        } else {
+            let speaker_name = if !finishing.speaker_name.trim().is_empty() {
+                finishing.speaker_name.trim().to_string()
+            } else if !app_settings.default_speaker_name.trim().is_empty() {
+                app_settings.default_speaker_name.trim().to_string()
+            } else {
+                "Joseph Mayaki".to_string()
+            };
+            let speaker_role = if !finishing.speaker_role.trim().is_empty() {
+                finishing.speaker_role.trim().to_string()
+            } else if !app_settings.default_speaker_title.trim().is_empty() {
+                app_settings.default_speaker_title.trim().to_string()
+            } else {
+                "CONVENER".to_string()
+            };
+            let logo_opt = if !app_settings.org_logo_path.trim().is_empty()
+                && Path::new(app_settings.org_logo_path.trim()).exists()
+            {
+                Some(app_settings.org_logo_path.trim())
+            } else {
+                None
+            };
+            render_gfg_speaker_lower_third_png(&speaker_name, &speaker_role, logo_opt, &lt_out)
+                .is_ok()
+        };
+
+        if rendered_ok {
+            overlays.push(MasterOverlaySpec {
+                png_path: lt_out,
+                start_sec: content_offset + finishing.speaker_lt_start_sec.max(0.0),
+                duration_sec: finishing.speaker_lt_duration_sec.clamp(2.0, 20.0),
+            });
+        }
+    }
+
+    for callout in finishing.callouts.iter().filter(|c| c.enabled && !c.text.trim().is_empty()) {
+        let co_out = overlays_dir.join(format!("callout_{:02}.png", callout.id));
+        let rendered_ok = if let Some(ref cp) = callout.custom_png_path {
+            if !cp.trim().is_empty() && Path::new(cp.trim()).exists() {
+                render_custom_overlay_png(cp.trim(), OverlayPlacement::CenteredCallout, &co_out)
+                    .is_ok()
+            } else {
+                render_gfg_callout_banner_png(&callout.text, &co_out).is_ok()
+            }
+        } else {
+            render_gfg_callout_banner_png(&callout.text, &co_out).is_ok()
+        };
+
+        if rendered_ok {
+            overlays.push(MasterOverlaySpec {
+                png_path: co_out,
+                start_sec: content_offset + callout.time_sec.max(0.0),
+                duration_sec: callout.duration_sec.clamp(2.0, 20.0),
+            });
+        }
+    }
+
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+
+    let chosen_quality = MasterQuality::from_str_lossy(
+        quality
+            .as_deref()
+            .unwrap_or(&app_settings.default_render_quality),
+    );
+    let (target_w, target_h) = chosen_quality.target_dimensions(media_info.width, media_info.height);
+
+    // Export offset-shifted subtitles (.srt, .vtt, and optional burned-in .ass)
+    let mut srt_out_path: Option<String> = None;
+    let mut burn_ass_path: Option<PathBuf> = None;
+    if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
+        if let Ok(raw_cues) = parse_vtt_file(&state.vtt_file) {
+            let mut shifted_cues = retime_cues_to_timeline(&raw_cues, &keeps);
+            for c in &mut shifted_cues {
+                c.start_sec = ((c.start_sec + content_offset) * 1000.0).round() / 1000.0;
+                c.end_sec = ((c.end_sec + content_offset) * 1000.0).round() / 1000.0;
+            }
+            if !shifted_cues.is_empty() {
+                let srt_p = master_dir.join(format!("episode_{:02}_master.srt", episode_id));
+                if fs::write(&srt_p, format_srt(&shifted_cues)).is_ok() {
+                    srt_out_path = Some(srt_p.to_string_lossy().to_string());
+                }
+                let vtt_p = master_dir.join(format!("episode_{:02}_master.vtt", episode_id));
+                let _ = fs::write(&vtt_p, format_vtt(&shifted_cues));
+
+                if burn_subtitles.unwrap_or(false) {
+                    let ass_p = overlays_dir.join(format!("episode_{:02}_master.ass", episode_id));
+                    if fs::write(&ass_p, format_ass(&shifted_cues, target_w, target_h)).is_ok() {
+                        burn_ass_path = Some(ass_p);
+                    }
+                }
+            }
+        }
+    }
+
+    // Export offset-shifted YouTube Chapters & Publishing Kit text file
+    let shifted_chapters = shift_chapters_for_master(&state.chapters, &keeps, content_offset);
+    let chapters_text = shifted_chapters
+        .iter()
+        .map(|c| format!("{} {}", c.time_str, c.title))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ch_path = master_dir.join("youtube_chapters.txt");
+    let chapters_out = if fs::write(&ch_path, &chapters_text).is_ok() {
+        Some(ch_path.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    let kit_path = master_dir.join("youtube_publishing_kit.txt");
+    let kit_body = format!(
+        "TITLE:\n{}\n\nDESCRIPTION:\n{}\n\nCHAPTERS (EXACT MASTER TIMECODES):\n{}\n\nTAGS:\n{}\n",
+        if finishing.youtube_title.is_empty() {
+            &state.title
+        } else {
+            &finishing.youtube_title
+        },
+        finishing.youtube_description,
+        chapters_text,
+        finishing.youtube_tags.join(", ")
+    );
+    let publishing_kit_out = if fs::write(&kit_path, kit_body).is_ok() {
+        Some(kit_path.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    let plan = MasterRenderPlan {
+        quality: chosen_quality,
+        crossfade_ms: 10.0,
+        loudnorm: loudnorm.unwrap_or(app_settings.loudnorm),
+        punch_in_zoom: punch_in_zoom.unwrap_or(app_settings.punch_in_zoom),
+        fps: media_info.fps,
+        source_width: media_info.width,
+        source_height: media_info.height,
+        intro_video_path: intro_path,
+        thumbnail_image_path: thumb_path,
+        thumbnail_hold_sec: finishing.thumbnail_hold_sec,
+        outro_image_path: outro_path,
+        outro_hold_sec: finishing.outro_hold_sec,
+        bg_music_path,
+        bg_music_volume_db: finishing.bg_music_volume_db,
+        overlays: overlays.clone(),
+        subtitle_path: burn_ass_path,
+    };
+
+    let out_mp4 = master_dir.join(format!("episode_{:02}_youtube_master.mp4", episode_id));
+    let renderer = FFmpegRenderer::default();
+    let app_clone = app.clone();
+    let (rendered_path, total_dur) = renderer
+        .render_master_episode(
+            &resolved_media,
+            state.total_duration_sec,
+            &state.cuts,
+            state.padding_sec,
+            &out_mp4,
+            &plan,
+            move |pct| {
+                let _ = app_clone.emit(
+                    "render-progress",
+                    RenderProgressPayload {
+                        episode_id,
+                        percent: pct,
+                        stage: if pct >= 100.0 {
+                            "YouTube Master Complete!".to_string()
+                        } else {
+                            format!("Mastering YouTube MP4 ({:.0}%)...", pct)
+                        },
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(MasterRenderResponse {
+        output_path: rendered_path.to_string_lossy().to_string(),
+        output_dir: master_dir.to_string_lossy().to_string(),
+        subtitle_srt_path: srt_out_path,
+        chapters_path: chapters_out,
+        publishing_kit_path: publishing_kit_out,
+        duration_sec: total_dur,
+        content_offset_sec: (content_offset * 1000.0).round() / 1000.0,
+        overlays_applied: overlays.len(),
+    })
+}
+
+#[derive(Serialize)]
 pub struct UploadResponse {
     pub status: String,
     pub filename: String,
@@ -1300,6 +1781,7 @@ pub async fn ingest_episode(
         speakers,
         shorts: Vec::new(),
         short_crop: None,
+        finishing: Default::default(),
         summary,
         is_finalized: false,
         updated_at: String::new(),
@@ -1499,6 +1981,14 @@ fn default_short_caption_font_size() -> u32 {
     50
 }
 
+fn default_bg_music_volume_db() -> f64 {
+    -16.0
+}
+
+fn default_org_website_domain() -> String {
+    "godfirstgeneration.org".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub project_name: String,
@@ -1534,6 +2024,18 @@ pub struct AppSettings {
     pub short_logo_scale_pct: u32,
     #[serde(default = "default_short_caption_font_size")]
     pub short_caption_font_size: u32,
+    #[serde(default)]
+    pub default_intro_video_path: String,
+    #[serde(default)]
+    pub default_outro_image_path: String,
+    #[serde(default)]
+    pub default_bg_music_path: String,
+    #[serde(default = "default_bg_music_volume_db")]
+    pub default_bg_music_volume_db: f64,
+    #[serde(default)]
+    pub default_speaker_lt_png_path: String,
+    #[serde(default = "default_org_website_domain")]
+    pub org_website_domain: String,
 }
 
 impl Default for AppSettings {
@@ -1542,8 +2044,8 @@ impl Default for AppSettings {
         let groq_key = std::env::var("GROQ_API_KEY").unwrap_or_default();
         Self {
             project_name: "God-First Generation".to_string(),
-            default_speaker_name: "".to_string(),
-            default_speaker_title: "".to_string(),
+            default_speaker_name: "Joseph Mayaki".to_string(),
+            default_speaker_title: "CONVENER".to_string(),
             output_dir: "output".to_string(),
             default_padding_sec: 0.25,
             min_silence_sec: 1.5,
@@ -1551,7 +2053,7 @@ impl Default for AppSettings {
             loudnorm: true,
             editorial_profile: default_editorial_profile(),
             default_export_format: "all".to_string(),
-            default_render_quality: "draft".to_string(),
+            default_render_quality: "youtube_1440p".to_string(),
             gemini_api_key: key,
             gemini_model: default_gemini_model(),
             groq_api_key: groq_key,
@@ -1563,6 +2065,12 @@ impl Default for AppSettings {
             short_subtitle_style: default_short_subtitle_style(),
             short_logo_scale_pct: default_short_logo_scale_pct(),
             short_caption_font_size: default_short_caption_font_size(),
+            default_intro_video_path: String::new(),
+            default_outro_image_path: String::new(),
+            default_bg_music_path: String::new(),
+            default_bg_music_volume_db: default_bg_music_volume_db(),
+            default_speaker_lt_png_path: String::new(),
+            org_website_domain: default_org_website_domain(),
         }
     }
 }

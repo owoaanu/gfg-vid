@@ -7,9 +7,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::models::{
-    CutCategory, CutSegment, EditorialAnalysis, SpeakerIntro, YouTubeChapter,
+    CutCategory, CutSegment, EditorialAnalysis, InfoCallout, SpeakerIntro, YouTubeChapter,
 };
-use crate::vtt::{parse_timestamp_to_seconds, seconds_to_timestamp};
+use crate::vtt::{
+    generate_editorial_transcript_text, parse_timestamp_to_seconds, seconds_to_timestamp,
+    NormalizedCue,
+};
 
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-flash-latest";
 pub const GEMINI_FALLBACK_MODELS: &[&str] = &[
@@ -657,6 +660,222 @@ pub fn build_editorial_analysis(
         summary: raw_parsed.summary,
         speakers,
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiCalloutItem {
+    timecode: String,
+    text: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default = "default_callout_dur")]
+    duration_sec: f64,
+}
+
+fn default_callout_dur() -> f64 {
+    6.0
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiCalloutsResponse {
+    #[serde(default)]
+    callouts: Vec<GeminiCalloutItem>,
+}
+
+/// Uses Gemini (free AI Studio tier) to scan the cleaned post-cut transcript for moments
+/// where the Convener mentions community links, website resources, past episodes, devotionals,
+/// or key on-screen calls-to-action that deserve a centered lower-third banner.
+pub async fn detect_callouts_with_gemini(
+    api_key: &str,
+    model_name: Option<&str>,
+    retimed_cues: &[NormalizedCue],
+    episode_title: &str,
+    org_domain: &str,
+) -> Result<Vec<InfoCallout>> {
+    if api_key.trim().is_empty() {
+        return Err(anyhow!(
+            "GEMINI_API_KEY is required to auto-detect link callouts. Configure it in Studio Settings."
+        ));
+    }
+    if retimed_cues.is_empty() {
+        return Err(anyhow!("Cleaned post-cut transcript is empty."));
+    }
+
+    let model = model_name
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
+
+    let domain = if org_domain.trim().is_empty() {
+        "godfirstgeneration.org"
+    } else {
+        org_domain.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/')
+    };
+
+    let max_sec = retimed_cues.last().map(|c| c.end_sec).unwrap_or(0.0);
+    let formatted_tx = generate_editorial_transcript_text(retimed_cues, false);
+
+    let prompt = format!(
+        r#"You are a broadcast graphics producer for God-First Generation ({domain}).
+Below is the CLEANED post-cut transcript of "{episode_title}".
+
+Your task: Identify up to 6 key moments where the speaker explicitly mentions a website, community, past/previous episodes, devotional, resource, WhatsApp/social group, or clear call-to-action that should display a centered on-screen lower-third banner.
+
+Mapping guidelines (use clean, short, readable URLs or labels max 45 chars):
+- Mentioning joining the community / mentorship group -> "{domain}/community"
+- Mentioning the devotional / daily reading -> "{domain}/devotional"
+- Mentioning watching previous episodes / replays / series -> "{domain}/episodes"
+- Mentioning visiting the website / general resources -> "{domain}"
+- Any other explicit URL, handle, or resource named by the speaker -> format cleanly (no "https://")
+
+Strict Rules:
+1. Only place a callout where the speaker ACTUALLY mentions it in the transcript. If none are mentioned, return an empty list `[]`.
+2. Space callouts at least 20 seconds apart (no overlapping banners).
+3. Use exact timecodes (`HH:MM:SS.mmm` or `MM:SS`) from the transcript below.
+
+Return STRICT JSON:
+{{
+  "callouts": [
+    {{
+      "timecode": "00:08:15.000",
+      "text": "{domain}/community",
+      "duration_sec": 6.0,
+      "reason": "Convener invites listeners to join the community"
+    }}
+  ]
+}}
+
+Cleaned Post-Cut Transcript:
+{formatted_tx}
+"#
+    );
+
+    let text_content = call_gemini_json(api_key, &model, &prompt, 0.2).await?;
+    let parsed: GeminiCalloutsResponse = serde_json::from_str(&text_content)?;
+
+    let mut out = Vec::new();
+    for item in parsed.callouts {
+        if let Ok(raw_t) = parse_timestamp_to_seconds(&item.timecode) {
+            let t = raw_t.clamp(0.0, max_sec);
+            let txt = item.text.trim().to_string();
+            if !txt.is_empty() {
+                out.push(InfoCallout {
+                    id: out.len() + 1,
+                    time_sec: (t * 1000.0).round() / 1000.0,
+                    duration_sec: item.duration_sec.clamp(3.0, 12.0),
+                    text: txt,
+                    custom_png_path: None,
+                    reason: item.reason.trim().to_string(),
+                    enabled: true,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.time_sec.partial_cmp(&b.time_sec).unwrap_or(std::cmp::Ordering::Equal));
+    for (idx, c) in out.iter_mut().enumerate() {
+        c.id = idx + 1;
+    }
+
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YouTubePublishingKit {
+    pub title: String,
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
+/// Generates a polished, ready-to-paste YouTube Title, Description (embedding exact offset-shifted
+/// chapters accounting for Intro + Thumbnail duration), and SEO Tags via Gemini.
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_youtube_kit_with_gemini(
+    api_key: &str,
+    model_name: Option<&str>,
+    retimed_cues: &[NormalizedCue],
+    episode_id: usize,
+    episode_title: &str,
+    series_name: &str,
+    series_hashtag: &str,
+    shifted_chapters: &[YouTubeChapter],
+    org_domain: &str,
+) -> Result<YouTubePublishingKit> {
+    if api_key.trim().is_empty() {
+        return Err(anyhow!(
+            "GEMINI_API_KEY is required to generate the YouTube Publishing Kit."
+        ));
+    }
+
+    let model = model_name
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
+
+    let domain = if org_domain.trim().is_empty() {
+        "https://godfirstgeneration.org".to_string()
+    } else if org_domain.starts_with("http") {
+        org_domain.trim().to_string()
+    } else {
+        format!("https://{}", org_domain.trim())
+    };
+
+    let chapters_block = if shifted_chapters.is_empty() {
+        "00:00 Opening Prayer & Teaching".to_string()
+    } else {
+        shifted_chapters
+            .iter()
+            .map(|c| format!("{} {}", c.time_str, c.title))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Keep prompt compact for long transcripts (first 12,000 chars + summary context)
+    let full_tx = generate_editorial_transcript_text(retimed_cues, false);
+    let tx_sample: String = full_tx.chars().take(14_000).collect();
+
+    let prompt = format!(
+        r#"You are a YouTube growth & ministry content strategist for {series_name} ({domain}).
+
+Episode #{episode_id}: "{episode_title}"
+Series Hashtag: {series_hashtag}
+
+Exact Final YouTube Chapters (already shifted for Intro + Thumbnail — include these VERBATIM in the description under a "Chapters:" heading):
+{chapters_block}
+
+Create a complete, high-converting, respectful YouTube Publishing Kit:
+1. "title": Clear, compelling YouTube title (max 85 chars) including the topic and "{series_hashtag} Ep {episode_id}".
+2. "description": Well-formatted YouTube description with:
+   - 2-sentence compelling hook summarizing the episode
+   - 3-5 bullet-point key takeaways
+   - The exact "Chapters:" block provided above (do NOT change any timestamp!)
+   - Clean "Connect with Us" links ({domain}, {domain}/community, {domain}/devotional)
+   - 3-5 relevant hashtags at the bottom
+3. "tags": Array of 12 to 16 crisp YouTube SEO tags (plain strings, no `#`).
+
+Return STRICT JSON:
+{{
+  "title": "...",
+  "description": "...",
+  "tags": ["tag1", "tag2"]
+}}
+
+Episode Transcript Excerpt:
+{tx_sample}
+"#
+    );
+
+    let text_content = call_gemini_json(api_key, &model, &prompt, 0.35).await?;
+    let mut parsed: YouTubePublishingKit = serde_json::from_str(&text_content)?;
+    parsed.title = parsed.title.trim().to_string();
+    parsed.description = parsed.description.trim().to_string();
+    parsed.tags = parsed
+        .tags
+        .into_iter()
+        .map(|t| t.trim().trim_start_matches('#').to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    Ok(parsed)
 }
 
 #[cfg(test)]

@@ -28,7 +28,13 @@
     short_bg_color: '#12601F',
     short_subtitle_style: 'static',
     short_logo_scale_pct: 100,
-    short_caption_font_size: 50
+    short_caption_font_size: 50,
+    default_intro_video_path: '',
+    default_outro_image_path: '',
+    default_bg_music_path: '',
+    default_bg_music_volume_db: -16.0,
+    default_speaker_lt_png_path: '',
+    org_website_domain: 'godfirstgeneration.org'
   };
 
   let showApiKey = false;
@@ -90,6 +96,42 @@
       }
     } catch (err) {
       errorMsg = `Failed to pick logo: ${err.message || err}`;
+    }
+  }
+
+  async function handleBrowseIntroVideo() {
+    try {
+      const file = await pickFile('Select Reusable Short Intro Video', ['mp4', 'mov', 'mkv', 'webm']);
+      if (file) settings.default_intro_video_path = file;
+    } catch (err) {
+      errorMsg = `Failed to pick intro video: ${err.message || err}`;
+    }
+  }
+
+  async function handleBrowseOutroImage() {
+    try {
+      const file = await pickFile('Select Reusable Static Outro Image (16:9)', ['jpg', 'jpeg', 'png', 'webp']);
+      if (file) settings.default_outro_image_path = file;
+    } catch (err) {
+      errorMsg = `Failed to pick outro image: ${err.message || err}`;
+    }
+  }
+
+  async function handleBrowseBgMusic() {
+    try {
+      const file = await pickFile('Select Intro / Outro Background Music Track', ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac']);
+      if (file) settings.default_bg_music_path = file;
+    } catch (err) {
+      errorMsg = `Failed to pick music track: ${err.message || err}`;
+    }
+  }
+
+  async function handleBrowseSpeakerLtPng() {
+    try {
+      const file = await pickFile('Select Optional Custom Speaker Lower-Third PNG', ['png', 'svg']);
+      if (file) settings.default_speaker_lt_png_path = file;
+    } catch (err) {
+      errorMsg = `Failed to pick lower-third PNG: ${err.message || err}`;
     }
   }
 
@@ -310,6 +352,98 @@
               <option value="static">Clean Static Black Lines (Centered in White Box)</option>
               <option value="highlight">Active-Word Highlight in Brand Green (Karaoke)</option>
             </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- Section 2B: Reusable All-In-One Finishing Assets (Intro / Outro / Music / Lower-Third) -->
+      <div class="settings-section">
+        <div class="section-title">
+          <span>🎬 Reusable Finishing Assets (Kdenlive Replacement)</span>
+        </div>
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="setOrgDomain">Organization Website Domain</label>
+            <input
+              id="setOrgDomain"
+              type="text"
+              placeholder="godfirstgeneration.org"
+              bind:value={settings.org_website_domain}
+            />
+            <span class="field-hint">Used by Gemini to auto-suggest centered link banners & YouTube descriptions.</span>
+          </div>
+
+          <div class="form-group">
+            <label for="setMusicVol">BG Music Level ({settings.default_bg_music_volume_db} dB)</label>
+            <input
+              id="setMusicVol"
+              type="number"
+              step="1"
+              min="-32"
+              max="-4"
+              bind:value={settings.default_bg_music_volume_db}
+            />
+            <span class="field-hint">Default -16 dB (fades in on Intro/Thumbnail, fades out under opening prayer, returns on Outro).</span>
+          </div>
+
+          <div class="form-group full-width">
+            <label for="setIntroVideo">Default Short Intro Video (.mp4 / .mov)</label>
+            <div class="input-with-button">
+              <input
+                id="setIntroVideo"
+                type="text"
+                placeholder="Optional — plays first before the Episode Thumbnail"
+                bind:value={settings.default_intro_video_path}
+              />
+              <button type="button" class="btn-input-addon" on:click={handleBrowseIntroVideo}>
+                🎬 Browse...
+              </button>
+            </div>
+          </div>
+
+          <div class="form-group full-width">
+            <label for="setOutroImage">Default Static Outro Card Image (16:9 .jpg / .png)</label>
+            <div class="input-with-button">
+              <input
+                id="setOutroImage"
+                type="text"
+                placeholder="Optional — held for 6s after Convener's closing prayer"
+                bind:value={settings.default_outro_image_path}
+              />
+              <button type="button" class="btn-input-addon" on:click={handleBrowseOutroImage}>
+                🖼️ Browse...
+              </button>
+            </div>
+          </div>
+
+          <div class="form-group full-width">
+            <label for="setBgMusic">Default Intro / Outro Background Music (.mp3 / .wav / .m4a)</label>
+            <div class="input-with-button">
+              <input
+                id="setBgMusic"
+                type="text"
+                placeholder="Optional — automatically fades in/out over Intro, Thumbnail, and Outro"
+                bind:value={settings.default_bg_music_path}
+              />
+              <button type="button" class="btn-input-addon" on:click={handleBrowseBgMusic}>
+                🎵 Browse...
+              </button>
+            </div>
+          </div>
+
+          <div class="form-group full-width">
+            <label for="setSpeakerLtPng">Optional Custom Speaker Lower-Third PNG (Leave blank for built-in GFG gold & green template)</label>
+            <div class="input-with-button">
+              <input
+                id="setSpeakerLtPng"
+                type="text"
+                placeholder="Optional transparent PNG — leave blank to auto-generate GFG Lower-Third"
+                bind:value={settings.default_speaker_lt_png_path}
+              />
+              <button type="button" class="btn-input-addon" on:click={handleBrowseSpeakerLtPng}>
+                🖼️ Browse...
+              </button>
+            </div>
           </div>
         </div>
       </div>

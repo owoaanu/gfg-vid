@@ -12,6 +12,7 @@
   import SettingsModal from './components/SettingsModal.svelte';
   import BlockingLoader from './components/BlockingLoader.svelte';
   import ShortsPanel from './components/ShortsPanel.svelte';
+  import FinishingPanel from './components/FinishingPanel.svelte';
   import {
     listEpisodes,
     getSession,
@@ -355,7 +356,7 @@
         onAudition={handleAuditionSelection}
       />
 
-      <!-- Workspace Mode Switcher: Editorial Cuts vs Post-Cut Short-Form Studio -->
+      <!-- Workspace Mode Switcher: Editorial Cuts vs Finishing & Release vs Short-Form Studio -->
       <div class="workspace-tabs">
         <button
           class="ws-tab"
@@ -366,6 +367,13 @@
         </button>
         <button
           class="ws-tab"
+          class:active={activeTab === 'finishing'}
+          on:click={() => (activeTab = 'finishing')}
+        >
+          🎬 Finishing &amp; Release
+        </button>
+        <button
+          class="ws-tab"
           class:active={activeTab === 'shorts'}
           on:click={() => (activeTab = 'shorts')}
         >
@@ -373,7 +381,22 @@
         </button>
       </div>
 
-      {#if activeTab === 'shorts'}
+      {#if activeTab === 'finishing'}
+        <FinishingPanel
+          episodeId={currentEpisodeId}
+          episodeTitle={sessionData?.state?.title || ''}
+          {currentTime}
+          finalDurationSec={metrics.final_duration_sec}
+          savedFinishing={sessionData?.state?.finishing || null}
+          onFinishingChange={(updated) => {
+            if (sessionData && sessionData.state) {
+              sessionData.state.finishing = updated;
+              sessionData = { ...sessionData };
+            }
+          }}
+          onPreviewTime={handlePreviewShort}
+        />
+      {:else if activeTab === 'shorts'}
         <ShortsPanel
           episodeId={currentEpisodeId}
           episodeTitle={sessionData?.state?.title || ''}

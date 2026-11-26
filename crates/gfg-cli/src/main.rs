@@ -575,6 +575,7 @@ async fn cmd_analyze(
         speakers: analysis.speakers,
         shorts: Vec::new(),
         short_crop: None,
+        finishing: Default::default(),
         summary: analysis.summary,
         is_finalized: false,
         updated_at: String::new(),

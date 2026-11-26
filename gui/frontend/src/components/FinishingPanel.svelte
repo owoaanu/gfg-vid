@@ -1,0 +1,1340 @@
+<script>
+  import { onMount } from 'svelte';
+  import {
+    saveFinishingConfig,
+    detectCallouts,
+    generateYoutubeKit,
+    renderMasterEpisode,
+    mapEditedToSource,
+    readImageDataUrl,
+    getAppSettings,
+    pickFile,
+    listenTauriEvent,
+  } from '../lib/api.js';
+  import { runBackgroundTask } from '../lib/tasks.js';
+  import { formatDuration } from '../lib/utils.js';
+
+  export let episodeId = 1;
+  export let episodeTitle = '';
+  export let currentTime = 0;
+  export let finalDurationSec = 0;
+  export let savedFinishing = null;
+  export let onFinishingChange = (updated) => {};
+  export let onPreviewTime = (sourceSec) => {};
+
+  const DEFAULT_FINISHING = {
+    intro_video_path: null,
+    thumbnail_image_path: null,
+    thumbnail_hold_sec: 3.0,
+    outro_image_path: null,
+    outro_hold_sec: 6.0,
+    bg_music_path: null,
+    bg_music_volume_db: -16.0,
+    show_speaker_lower_third: true,
+    speaker_name: 'Joseph Mayaki',
+    speaker_role: 'CONVENER',
+    speaker_lt_start_sec: 4.0,
+    speaker_lt_duration_sec: 7.0,
+    custom_speaker_lt_png: null,
+    callouts: [],
+    youtube_title: '',
+    youtube_description: '',
+    youtube_tags: [],
+  };
+
+  let cfg = { ...DEFAULT_FINISHING };
+  let globalDefaults = {
+    default_intro_video_path: '',
+    default_outro_image_path: '',
+    default_bg_music_path: '',
+    default_bg_music_volume_db: -16.0,
+    default_speaker_lt_png_path: '',
+    default_speaker_name: 'Joseph Mayaki',
+    default_speaker_title: 'CONVENER',
+    org_website_domain: 'godfirstgeneration.org',
+    default_render_quality: 'youtube_1440p',
+    loudnorm: true,
+    punch_in_zoom: true,
+  };
+
+  // Master Export Options
+  let quality = 'youtube_1440p';
+  let loudnorm = true;
+  let punchInZoom = true;
+  let burnSubtitles = false;
+
+  // Image Previews
+  let thumbPreviewUrl = '';
+  let outroPreviewUrl = '';
+  let customLtPreviewUrl = '';
+
+  // UI state
+  let isDetectingCallouts = false;
+  let isGeneratingKit = false;
+  let isRenderingMaster = false;
+  let isSaving = false;
+  let errorMsg = '';
+  let copiedField = '';
+  let lastMasterResult = null;
+  let tagsInput = '';
+
+  // New callout quick form
+  let newCalloutText = 'godfirstgeneration.org/community';
+  let newCalloutTime = 30;
+  let newCalloutDur = 6;
+  let activePreviewCalloutText = 'godfirstgeneration.org/community';
+
+  let lastEpId = episodeId;
+
+  function hydrateFromProps() {
+    cfg = {
+      ...DEFAULT_FINISHING,
+      ...(savedFinishing || {}),
+      callouts: Array.isArray(savedFinishing?.callouts)
+        ? savedFinishing.callouts.map((c) => ({ ...c }))
+        : [],
+      youtube_tags: Array.isArray(savedFinishing?.youtube_tags)
+        ? [...savedFinishing.youtube_tags]
+        : [],
+    };
+    if (!cfg.speaker_name && globalDefaults.default_speaker_name) {
+      cfg.speaker_name = globalDefaults.default_speaker_name;
+    }
+    if (!cfg.speaker_role && globalDefaults.default_speaker_title) {
+      cfg.speaker_role = globalDefaults.default_speaker_title;
+    }
+    tagsInput = (cfg.youtube_tags || []).join(', ');
+    if (cfg.callouts.length > 0) {
+      activePreviewCalloutText = cfg.callouts[0].text || activePreviewCalloutText;
+    }
+    refreshPreviews();
+  }
+
+  onMount(async () => {
+    try {
+      const s = await getAppSettings();
+      if (s) {
+        globalDefaults = { ...globalDefaults, ...s };
+        if (s.default_render_quality && ['youtube_1440p', 'youtube_1080p', 'draft'].includes(s.default_render_quality)) {
+          quality = s.default_render_quality;
+        }
+        if (s.loudnorm !== undefined) loudnorm = Boolean(s.loudnorm);
+        if (s.punch_in_zoom !== undefined) punchInZoom = Boolean(s.punch_in_zoom);
+        if (s.org_website_domain) {
+          newCalloutText = `${s.org_website_domain}/community`;
+        }
+      }
+    } catch (e) {
+      console.warn('Could not load global finishing defaults:', e);
+    }
+    hydrateFromProps();
+  });
+
+  $: if (episodeId !== lastEpId) {
+    lastEpId = episodeId;
+    lastMasterResult = null;
+    errorMsg = '';
+    hydrateFromProps();
+  }
+
+  $: effectiveIntro = cfg.intro_video_path || globalDefaults.default_intro_video_path || '';
+  $: effectiveOutro = cfg.outro_image_path || globalDefaults.default_outro_image_path || '';
+  $: effectiveMusic = cfg.bg_music_path || globalDefaults.default_bg_music_path || '';
+  $: effectiveSpeakerLtPng = cfg.custom_speaker_lt_png || globalDefaults.default_speaker_lt_png_path || '';
+
+  function baseName(p) {
+    if (!p) return '';
+    return p.split('/').pop().split('\\').pop();
+  }
+
+  async function refreshPreviews() {
+    thumbPreviewUrl = await loadImg(cfg.thumbnail_image_path);
+    outroPreviewUrl = await loadImg(cfg.outro_image_path || globalDefaults.default_outro_image_path);
+    customLtPreviewUrl = await loadImg(cfg.custom_speaker_lt_png || globalDefaults.default_speaker_lt_png_path);
+  }
+
+  async function loadImg(p) {
+    if (!p || !p.trim()) return '';
+    try {
+      return await readImageDataUrl(p);
+    } catch {
+      return '';
+    }
+  }
+
+  async function persist() {
+    isSaving = true;
+    errorMsg = '';
+    try {
+      const payload = {
+        ...cfg,
+        thumbnail_hold_sec: Number(cfg.thumbnail_hold_sec) || 3.0,
+        outro_hold_sec: Number(cfg.outro_hold_sec) || 6.0,
+        bg_music_volume_db: Number(cfg.bg_music_volume_db ?? -16.0),
+        speaker_lt_start_sec: Math.max(0, Number(cfg.speaker_lt_start_sec) || 0),
+        speaker_lt_duration_sec: Math.max(2, Number(cfg.speaker_lt_duration_sec) || 7),
+        youtube_tags: tagsInput
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+      };
+      const saved = await saveFinishingConfig(episodeId, payload);
+      cfg = saved;
+      onFinishingChange(saved);
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    } finally {
+      isSaving = false;
+    }
+  }
+
+  async function pickAsset(kind) {
+    try {
+      if (kind === 'intro') {
+        const f = await pickFile('Select Short Intro Video (.mp4 / .mov)', ['mp4', 'mov', 'mkv', 'webm']);
+        if (f) { cfg.intro_video_path = f; await persist(); }
+      } else if (kind === 'thumb') {
+        const f = await pickFile('Select Episode Thumbnail Image (16:9)', ['jpg', 'jpeg', 'png', 'webp']);
+        if (f) { cfg.thumbnail_image_path = f; await persist(); await refreshPreviews(); }
+      } else if (kind === 'outro') {
+        const f = await pickFile('Select Static Outro Card Image (16:9)', ['jpg', 'jpeg', 'png', 'webp']);
+        if (f) { cfg.outro_image_path = f; await persist(); await refreshPreviews(); }
+      } else if (kind === 'music') {
+        const f = await pickFile('Select Intro / Outro BG Music Track', ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac']);
+        if (f) { cfg.bg_music_path = f; await persist(); }
+      } else if (kind === 'speaker_lt') {
+        const f = await pickFile('Select Custom Speaker Lower-Third PNG', ['png', 'svg']);
+        if (f) { cfg.custom_speaker_lt_png = f; await persist(); await refreshPreviews(); }
+      }
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    }
+  }
+
+  async function pickCalloutPng(calloutId) {
+    try {
+      const f = await pickFile('Select Custom Centered Callout PNG', ['png', 'svg']);
+      if (f) {
+        cfg.callouts = cfg.callouts.map((c) => (c.id === calloutId ? { ...c, custom_png_path: f } : c));
+        await persist();
+      }
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    }
+  }
+
+  async function handleDetectCallouts() {
+    isDetectingCallouts = true;
+    errorMsg = '';
+    try {
+      const detected = await detectCallouts(episodeId);
+      cfg.callouts = detected;
+      if (detected.length > 0) {
+        activePreviewCalloutText = detected[0].text;
+      }
+      onFinishingChange({ ...cfg });
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    } finally {
+      isDetectingCallouts = false;
+    }
+  }
+
+  async function handleAddCallout() {
+    const txt = newCalloutText.trim();
+    if (!txt) return;
+    const next = {
+      id: cfg.callouts.length + 1,
+      time_sec: Math.max(0, Number(newCalloutTime) || 0),
+      duration_sec: Math.max(2, Number(newCalloutDur) || 6),
+      text: txt,
+      custom_png_path: null,
+      reason: 'Added manually',
+      enabled: true,
+    };
+    cfg.callouts = [...cfg.callouts, next].sort((a, b) => a.time_sec - b.time_sec);
+    activePreviewCalloutText = txt;
+    await persist();
+  }
+
+  async function handleDeleteCallout(id) {
+    cfg.callouts = cfg.callouts.filter((c) => c.id !== id);
+    await persist();
+  }
+
+  async function handleJumpToEditedTime(editedSec) {
+    try {
+      const srcSec = await mapEditedToSource(episodeId, Number(editedSec) || 0);
+      onPreviewTime(srcSec);
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    }
+  }
+
+  async function handleGenerateKit() {
+    isGeneratingKit = true;
+    errorMsg = '';
+    try {
+      await persist();
+      const kit = await generateYoutubeKit(episodeId);
+      cfg.youtube_title = kit.title;
+      cfg.youtube_description = kit.description;
+      cfg.youtube_tags = kit.tags || [];
+      tagsInput = cfg.youtube_tags.join(', ');
+      onFinishingChange({ ...cfg });
+    } catch (err) {
+      errorMsg = err.message || String(err);
+    } finally {
+      isGeneratingKit = false;
+    }
+  }
+
+  async function copyText(label, val) {
+    try {
+      await navigator.clipboard.writeText(val || '');
+      copiedField = label;
+      setTimeout(() => { if (copiedField === label) copiedField = ''; }, 1800);
+    } catch (err) {
+      errorMsg = 'Clipboard copy failed: ' + (err.message || err);
+    }
+  }
+
+  async function handleRenderMaster() {
+    isRenderingMaster = true;
+    errorMsg = '';
+    lastMasterResult = null;
+    await persist();
+
+    runBackgroundTask({
+      title: `YouTube Master (${quality === 'youtube_1440p' ? '1440p VP9' : quality === 'youtube_1080p' ? '1080p HD' : '720p Draft'}) — Ep #${episodeId}`,
+      type: 'render',
+      action: async (updateProgress) => {
+        updateProgress('Preparing Intro, Thumbnail, Overlays, Outro & BG Music...', 0);
+        const unlisten = await listenTauriEvent('render-progress', (p) => {
+          if (p && Number(p.episode_id) === Number(episodeId)) {
+            updateProgress(p.stage || 'Mastering YouTube MP4...', p.percent ?? 0);
+          }
+        });
+        try {
+          return await renderMasterEpisode(episodeId, {
+            quality,
+            loudnorm,
+            punchInZoom,
+            burnSubtitles,
+          });
+        } finally {
+          unlisten();
+        }
+      },
+      onSuccess: (res) => {
+        lastMasterResult = res;
+        isRenderingMaster = false;
+      },
+      onError: (err) => {
+        errorMsg = err.message || String(err);
+        isRenderingMaster = false;
+      },
+    });
+  }
+</script>
+
+<section class="finishing-studio">
+  <div class="fin-header">
+    <div>
+      <h2>All-In-One Finishing &amp; Release Studio</h2>
+      <p class="sub-hint">
+        Assembles <strong>Intro → Episode Thumbnail → Cleaned Teaching ({formatDuration(finalDurationSec)}) + Lower-Thirds &amp; Callouts → Static Outro</strong> with fading BG music &amp; YouTube mastering — zero Kdenlive needed.
+      </p>
+    </div>
+    <div class="fin-header-status">
+      {#if isSaving}
+        <span class="save-badge">Saving...</span>
+      {:else}
+        <span class="save-badge ok">✓ Synced</span>
+      {/if}
+    </div>
+  </div>
+
+  {#if errorMsg}
+    <div class="error-banner">⚠️ {errorMsg}</div>
+  {/if}
+
+  <!-- 1. ASSEMBLY SEQUENCE STRIP -->
+  <div class="fin-card">
+    <div class="card-head">
+      <h3>1. Episode Assembly Sequence &amp; Intro/Outro BG Music</h3>
+      <span class="mini-note">Global defaults from Settings apply automatically — override per episode below.</span>
+    </div>
+
+    <div class="assembly-grid">
+      <!-- Intro Video -->
+      <div class="slot-box">
+        <div class="slot-badge">STEP 1 • INTRO</div>
+        <div class="slot-title">Short Intro Video</div>
+        <div class="slot-file font-mono" title={effectiveIntro}>
+          {effectiveIntro ? baseName(effectiveIntro) : 'None (starts with Thumbnail)'}
+        </div>
+        <div class="slot-actions">
+          <button type="button" class="btn-mini" on:click={() => pickAsset('intro')}>🎬 Choose</button>
+          {#if cfg.intro_video_path}
+            <button type="button" class="btn-clear" on:click={async () => { cfg.intro_video_path = null; await persist(); }}>Use Default</button>
+          {/if}
+        </div>
+      </div>
+
+      <!-- Thumbnail Card -->
+      <div class="slot-box">
+        <div class="slot-badge">STEP 2 • BEFORE PRAYER</div>
+        <div class="slot-title">Episode Thumbnail Card</div>
+        {#if thumbPreviewUrl}
+          <img src={thumbPreviewUrl} alt="Thumbnail preview" class="slot-thumb" />
+        {:else}
+          <div class="slot-file font-mono">Not attached yet</div>
+        {/if}
+        <div class="slot-inline-row">
+          <button type="button" class="btn-mini" on:click={() => pickAsset('thumb')}>🖼️ Choose</button>
+          <label class="sec-input">
+            <span>Hold</span>
+            <input type="number" min="0.5" max="15" step="0.5" bind:value={cfg.thumbnail_hold_sec} on:change={persist} />
+            <span>s</span>
+          </label>
+          {#if cfg.thumbnail_image_path}
+            <button type="button" class="btn-clear" on:click={async () => { cfg.thumbnail_image_path = null; thumbPreviewUrl = ''; await persist(); }}>✕</button>
+          {/if}
+        </div>
+      </div>
+
+      <!-- Cleaned Teaching -->
+      <div class="slot-box slot-main">
+        <div class="slot-badge accent">STEP 3 • MAIN BODY</div>
+        <div class="slot-title">Cleaned Episode</div>
+        <div class="slot-duration font-mono">{formatDuration(finalDurationSec)}</div>
+        <div class="slot-sub">All approved silences, fillers &amp; prayer trims applied + Lower-Thirds &amp; Callouts.</div>
+      </div>
+
+      <!-- Static Outro -->
+      <div class="slot-box">
+        <div class="slot-badge">STEP 4 • OUTRO</div>
+        <div class="slot-title">Static Outro Card</div>
+        {#if outroPreviewUrl}
+          <img src={outroPreviewUrl} alt="Outro card preview" class="slot-thumb" />
+        {:else}
+          <div class="slot-file font-mono">{effectiveOutro ? baseName(effectiveOutro) : 'Set in Settings or pick here'}</div>
+        {/if}
+        <div class="slot-inline-row">
+          <button type="button" class="btn-mini" on:click={() => pickAsset('outro')}>🖼️ Choose</button>
+          <label class="sec-input">
+            <span>Hold</span>
+            <input type="number" min="1" max="20" step="0.5" bind:value={cfg.outro_hold_sec} on:change={persist} />
+            <span>s</span>
+          </label>
+          {#if cfg.outro_image_path}
+            <button type="button" class="btn-clear" on:click={async () => { cfg.outro_image_path = null; await persist(); await refreshPreviews(); }}>Default</button>
+          {/if}
+        </div>
+      </div>
+    </div>
+
+    <!-- Intro / Outro BG Music Row -->
+    <div class="music-row">
+      <div class="music-left">
+        <span class="music-icon">🎵</span>
+        <div>
+          <strong>Intro &amp; Outro Background Music Bed</strong>
+          <div class="mini-note">
+            Fades in over Intro + Thumbnail, ducks smoothly into opening prayer, then returns over the Outro card.
+          </div>
+        </div>
+      </div>
+      <div class="music-controls">
+        <span class="font-mono music-file" title={effectiveMusic}>
+          {effectiveMusic ? baseName(effectiveMusic) : 'No music selected'}
+        </span>
+        <button type="button" class="btn-mini" on:click={() => pickAsset('music')}>🎵 Pick Track</button>
+        {#if cfg.bg_music_path}
+          <button type="button" class="btn-clear" on:click={async () => { cfg.bg_music_path = null; await persist(); }}>Default</button>
+        {/if}
+        <label class="vol-slider">
+          <span>Level: <strong class="font-mono">{cfg.bg_music_volume_db} dB</strong></span>
+          <input type="range" min="-30" max="-6" step="1" bind:value={cfg.bg_music_volume_db} on:change={persist} />
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. GRAPHICS OVERLAYS: SPEAKER LOWER-THIRD & CENTERED CALLOUTS -->
+  <div class="overlays-grid">
+    <!-- Left: Speaker Lower-Third (Attachment 1 Style) -->
+    <div class="fin-card">
+      <div class="card-head">
+        <h3>2. Convener Speaker Lower-Third</h3>
+        <label class="toggle-inline">
+          <input type="checkbox" bind:checked={cfg.show_speaker_lower_third} on:change={persist} />
+          <span>Enabled</span>
+        </label>
+      </div>
+
+      <!-- Live Gold & Green Lower-Third Preview -->
+      <div class="lt-preview-stage">
+        {#if customLtPreviewUrl}
+          <img src={customLtPreviewUrl} alt="Custom Speaker Lower Third" class="custom-ov-img" />
+        {:else}
+          <div class="gfg-lt-mock">
+            <div class="lt-circle">🌳</div>
+            <div class="lt-bars">
+              <div class="lt-name-bar">{cfg.speaker_name || 'Joseph Mayaki'}</div>
+              <div class="lt-role-pill">{(cfg.speaker_role || 'CONVENER').toUpperCase()}</div>
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <div class="form-2col">
+        <label class="field">
+          <span>Speaker Name</span>
+          <input type="text" placeholder="Joseph Mayaki" bind:value={cfg.speaker_name} on:blur={persist} />
+        </label>
+        <label class="field">
+          <span>Role / Title</span>
+          <input type="text" placeholder="CONVENER" bind:value={cfg.speaker_role} on:blur={persist} />
+        </label>
+        <label class="field">
+          <span>Appear at (sec into teaching)</span>
+          <input type="number" min="0" step="1" bind:value={cfg.speaker_lt_start_sec} on:change={persist} />
+        </label>
+        <label class="field">
+          <span>Hold Duration (sec)</span>
+          <input type="number" min="2" max="20" step="0.5" bind:value={cfg.speaker_lt_duration_sec} on:change={persist} />
+        </label>
+      </div>
+
+      <div class="custom-png-row">
+        <button type="button" class="btn-mini" on:click={() => pickAsset('speaker_lt')}>🖼️ Custom PNG Override</button>
+        {#if cfg.custom_speaker_lt_png}
+          <button type="button" class="btn-clear" on:click={async () => { cfg.custom_speaker_lt_png = null; await persist(); await refreshPreviews(); }}>Use Built-in GFG Design</button>
+        {/if}
+        <span class="font-mono mini-path">
+          {effectiveSpeakerLtPng ? baseName(effectiveSpeakerLtPng) : 'Built-in GFG gold & green template'}
+        </span>
+      </div>
+    </div>
+
+    <!-- Right: Centered Info / Link Callout Banners (Attachment 3 Style) -->
+    <div class="fin-card">
+      <div class="card-head">
+        <h3>3. Centered Info / Link Callout Banners ({cfg.callouts.length})</h3>
+        <button type="button" class="btn-ai-sm" on:click={handleDetectCallouts} disabled={isDetectingCallouts}>
+          {#if isDetectingCallouts}
+            <span class="spinner"></span> Scanning...
+          {:else}
+            ✨ Auto-Detect Mentions (Gemini)
+          {/if}
+        </button>
+      </div>
+
+      <!-- Live Gold & Green Centered Banner Preview -->
+      <div class="lt-preview-stage centered">
+        <div class="gfg-callout-mock">
+          <div class="co-banner">{activePreviewCalloutText || 'godfirstgeneration.org/community'}</div>
+          <div class="co-tab"></div>
+        </div>
+      </div>
+
+      <!-- Quick Add Callout Row -->
+      <div class="add-callout-row">
+        <input
+          type="text"
+          placeholder="e.g. godfirstgeneration.org/community"
+          bind:value={newCalloutText}
+          on:input={() => (activePreviewCalloutText = newCalloutText)}
+          class="co-text-input"
+        />
+        <input type="number" min="0" step="1" bind:value={newCalloutTime} title="Edited timeline seconds" class="co-num" />
+        <button
+          type="button"
+          class="btn-mini"
+          title="Copy current video player timestamp"
+          on:click={() => (newCalloutTime = Math.round(currentTime))}
+        >
+          ⏱ Playhead
+        </button>
+        <button type="button" class="btn-mini primary" on:click={handleAddCallout}>+ Add</button>
+      </div>
+
+      {#if cfg.callouts.length === 0}
+        <div class="empty-callouts">
+          Click <strong>✨ Auto-Detect Mentions</strong> to let Gemini spot website, community, devotional, or episode mentions — or add one manually above.
+        </div>
+      {:else}
+        <div class="callout-list">
+          {#each cfg.callouts as co (co.id)}
+            <div class="callout-item" class:disabled={!co.enabled}>
+              <input type="checkbox" bind:checked={co.enabled} on:change={persist} />
+              <input
+                type="text"
+                bind:value={co.text}
+                on:focus={() => (activePreviewCalloutText = co.text)}
+                on:blur={persist}
+                class="co-item-text"
+              />
+              <input
+                type="number"
+                min="0"
+                step="1"
+                bind:value={co.time_sec}
+                on:change={persist}
+                class="co-num"
+                title="Edited time (sec)"
+              />
+              <input
+                type="number"
+                min="2"
+                max="15"
+                step="0.5"
+                bind:value={co.duration_sec}
+                on:change={persist}
+                class="co-num-sm"
+                title="Duration (sec)"
+              />
+              <button type="button" class="btn-icon" on:click={() => handleJumpToEditedTime(co.time_sec)} title="Preview moment in player">▶</button>
+              <button type="button" class="btn-icon" on:click={() => pickCalloutPng(co.id)} title={co.custom_png_path ? `Custom PNG: ${baseName(co.custom_png_path)}` : 'Optional custom PNG'}>🖼️</button>
+              <button type="button" class="btn-icon danger" on:click={() => handleDeleteCallout(co.id)} title="Remove callout">🗑</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  </div>
+
+  <!-- 3. MASTER EXPORT & YOUTUBE PUBLISHING KIT -->
+  <div class="fin-card master-card">
+    <div class="card-head">
+      <h3>4. Master Export &amp; YouTube Publishing Kit</h3>
+      <button type="button" class="btn-ai-sm" on:click={handleGenerateKit} disabled={isGeneratingKit}>
+        {#if isGeneratingKit}
+          <span class="spinner"></span> Writing SEO Kit...
+        {:else}
+          ✨ Generate YouTube Title, Description &amp; Tags (Gemini)
+        {/if}
+      </button>
+    </div>
+
+    <!-- Master Render Bar -->
+    <div class="master-render-bar">
+      <div class="master-opts">
+        <label class="opt-group">
+          <span>YouTube Resolution &amp; Codec</span>
+          <select bind:value={quality} disabled={isRenderingMaster}>
+            <option value="youtube_1440p">1440p YouTube VP9-Boost (2560×1440, CRF 17 — Sharpest)</option>
+            <option value="youtube_1080p">1080p YouTube Master (1920×1080, CRF 17)</option>
+            <option value="draft">720p Fast Draft Preview (CRF 23)</option>
+          </select>
+        </label>
+
+        <label class="check-pill">
+          <input type="checkbox" bind:checked={loudnorm} disabled={isRenderingMaster} />
+          <span>-14 LUFS Audio</span>
+        </label>
+
+        <label class="check-pill">
+          <input type="checkbox" bind:checked={punchInZoom} disabled={isRenderingMaster} />
+          <span>112% Punch-In Cuts</span>
+        </label>
+
+        <label class="check-pill">
+          <input type="checkbox" bind:checked={burnSubtitles} disabled={isRenderingMaster} />
+          <span>Burn-In Subtitles</span>
+        </label>
+      </div>
+
+      <button type="button" class="btn-render-master" on:click={handleRenderMaster} disabled={isRenderingMaster}>
+        {#if isRenderingMaster}
+          <span class="spinner"></span> Mastering in Background...
+        {:else}
+          🚀 Render Complete YouTube Master
+        {/if}
+      </button>
+    </div>
+
+    {#if lastMasterResult}
+      <div class="master-success font-mono">
+        <div class="ms-head">
+          ✓ Complete YouTube Master Rendered ({formatDuration(lastMasterResult.duration_sec)} • {lastMasterResult.overlays_applied} graphics overlays • +{lastMasterResult.content_offset_sec.toFixed(1)}s intro/thumbnail offset)
+        </div>
+        <div class="ms-row">🎬 Video: <strong>{lastMasterResult.output_path}</strong></div>
+        {#if lastMasterResult.subtitle_srt_path}
+          <div class="ms-row">💬 Shifted Captions (.srt): {lastMasterResult.subtitle_srt_path}</div>
+        {/if}
+        {#if lastMasterResult.chapters_path}
+          <div class="ms-row">📑 Shifted Chapters: {lastMasterResult.chapters_path}</div>
+        {/if}
+        {#if lastMasterResult.publishing_kit_path}
+          <div class="ms-row">📋 YouTube Publishing Kit: {lastMasterResult.publishing_kit_path}</div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Ready-to-Paste YouTube SEO Fields -->
+    <div class="yt-kit-grid">
+      <div class="field full-span">
+        <div class="field-top">
+          <span>YouTube Video Title</span>
+          <button type="button" class="btn-copy" on:click={() => copyText('title', cfg.youtube_title)}>
+            {copiedField === 'title' ? '✓ Copied' : '📋 Copy Title'}
+          </button>
+        </div>
+        <input
+          type="text"
+          placeholder={episodeTitle || 'Click "Generate YouTube Title, Description & Tags" above'}
+          bind:value={cfg.youtube_title}
+          on:blur={persist}
+        />
+      </div>
+
+      <div class="field full-span">
+        <div class="field-top">
+          <span>YouTube Description (includes exact offset-shifted Chapters)</span>
+          <button type="button" class="btn-copy" on:click={() => copyText('desc', cfg.youtube_description)}>
+            {copiedField === 'desc' ? '✓ Copied' : '📋 Copy Description'}
+          </button>
+        </div>
+        <textarea
+          rows="7"
+          placeholder="Summary, key takeaways, shifted YouTube chapters (accounting for Intro + Thumbnail), and GFG links..."
+          bind:value={cfg.youtube_description}
+          on:blur={persist}
+        ></textarea>
+      </div>
+
+      <div class="field full-span">
+        <div class="field-top">
+          <span>YouTube Tags (comma-separated)</span>
+          <button type="button" class="btn-copy" on:click={() => copyText('tags', tagsInput)}>
+            {copiedField === 'tags' ? '✓ Copied' : '📋 Copy Tags'}
+          </button>
+        </div>
+        <input
+          type="text"
+          placeholder="christian relationships, god first generation, mrg1010, godly dating, youth ministry..."
+          bind:value={tagsInput}
+          on:blur={persist}
+        />
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+  .finishing-studio {
+    display: flex;
+    flex-direction: column;
+    gap: 1.1rem;
+  }
+
+  .fin-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 1rem;
+    padding: 1rem 1.25rem;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+  }
+
+  .fin-header h2 {
+    margin: 0;
+    font-size: 1.05rem;
+    font-weight: 700;
+  }
+
+  .sub-hint {
+    margin: 0.25rem 0 0 0;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+  }
+
+  .save-badge {
+    font-size: 0.72rem;
+    padding: 0.2rem 0.6rem;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+  }
+
+  .save-badge.ok {
+    background: rgba(16, 185, 129, 0.14);
+    color: #34d399;
+  }
+
+  .error-banner {
+    background: rgba(244, 63, 94, 0.14);
+    border: 1px solid rgba(244, 63, 94, 0.35);
+    color: #fda4af;
+    border-radius: var(--radius-md);
+    padding: 0.7rem 1rem;
+    font-size: 0.82rem;
+  }
+
+  .fin-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 1rem 1.2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+  }
+
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+  }
+
+  .card-head h3 {
+    margin: 0;
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .mini-note {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+  }
+
+  .assembly-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.75rem;
+  }
+
+  @media (max-width: 980px) {
+    .assembly-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .slot-box {
+    background: rgba(10, 14, 23, 0.65);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .slot-main {
+    border-color: rgba(34, 197, 94, 0.45);
+    background: rgba(20, 83, 45, 0.14);
+  }
+
+  .slot-badge {
+    font-size: 0.62rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+  }
+
+  .slot-badge.accent {
+    color: #4ade80;
+  }
+
+  .slot-title {
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .slot-duration {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: #4ade80;
+  }
+
+  .slot-sub {
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    line-height: 1.35;
+  }
+
+  .slot-file {
+    font-size: 0.72rem;
+    color: var(--accent-cyan);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .slot-thumb {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+  }
+
+  .slot-actions,
+  .slot-inline-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    margin-top: auto;
+  }
+
+  .sec-input {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+  }
+
+  .sec-input input {
+    width: 48px;
+    padding: 0.2rem 0.35rem;
+    font-size: 0.74rem;
+  }
+
+  .music-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.8rem;
+    padding: 0.75rem 0.9rem;
+    border-radius: var(--radius-sm);
+    background: rgba(99, 102, 241, 0.07);
+    border: 1px solid rgba(99, 102, 241, 0.22);
+  }
+
+  .music-left {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    font-size: 0.82rem;
+  }
+
+  .music-icon {
+    font-size: 1.25rem;
+  }
+
+  .music-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+  }
+
+  .music-file {
+    font-size: 0.74rem;
+    color: var(--accent-cyan);
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .vol-slider {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+  }
+
+  .vol-slider input {
+    width: 90px;
+    accent-color: #22c55e;
+  }
+
+  .overlays-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.25fr;
+    gap: 1rem;
+  }
+
+  @media (max-width: 960px) {
+    .overlays-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .lt-preview-stage {
+    background: linear-gradient(135deg, #0b1220, #16233b);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.9rem 1rem;
+    min-height: 76px;
+    display: flex;
+    align-items: center;
+  }
+
+  .lt-preview-stage.centered {
+    justify-content: center;
+  }
+
+  .custom-ov-img {
+    max-height: 62px;
+    max-width: 100%;
+    object-fit: contain;
+  }
+
+  .gfg-lt-mock {
+    display: flex;
+    align-items: center;
+    gap: 0;
+  }
+
+  .lt-circle {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    background: #185a2a;
+    border: 4px solid #c59d47;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.25rem;
+    z-index: 2;
+    flex-shrink: 0;
+  }
+
+  .lt-bars {
+    margin-left: -12px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .lt-name-bar {
+    background: #ffffff;
+    color: #111111;
+    font-weight: 800;
+    font-size: 0.9rem;
+    padding: 0.3rem 1.8rem 0.3rem 1.15rem;
+    border-top: 3px solid #c59d47;
+    border-right: 6px solid #c59d47;
+    border-bottom: 3px solid #7d5e20;
+    border-bottom-right-radius: 26px;
+    box-shadow: inset 0 -3px 0 #c89f48;
+  }
+
+  .lt-role-pill {
+    align-self: flex-start;
+    background: #185a2a;
+    color: #ffffff;
+    font-size: 0.62rem;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+    padding: 0.16rem 1.1rem 0.16rem 1.15rem;
+    border-right: 4px solid #c59d47;
+    border-bottom-right-radius: 14px;
+    border-top: 2px solid #111111;
+  }
+
+  .gfg-callout-mock {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .co-banner {
+    background: #ffffff;
+    color: #111111;
+    font-weight: 800;
+    font-size: 0.84rem;
+    padding: 0.38rem 1.8rem;
+    border-top: 3px solid #c59d47;
+    border-left: 6px solid #c59d47;
+    border-right: 6px solid #c59d47;
+    border-bottom: 3px solid #7d5e20;
+    border-bottom-left-radius: 26px;
+    border-bottom-right-radius: 26px;
+    box-shadow: inset 0 -3px 0 #c89f48;
+  }
+
+  .co-tab {
+    width: 110px;
+    height: 13px;
+    background: #185a2a;
+    border-left: 4px solid #c59d47;
+    border-right: 4px solid #c59d47;
+    border-bottom: 3px solid #c59d47;
+    border-top: 2px solid #111111;
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
+  }
+
+  .form-2col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.65rem;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+  }
+
+  .field-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .custom-png-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .mini-path {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+  }
+
+  .add-callout-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+
+  .co-text-input,
+  .co-item-text {
+    flex: 1;
+    min-width: 150px;
+  }
+
+  .co-num {
+    width: 64px;
+  }
+
+  .co-num-sm {
+    width: 52px;
+  }
+
+  .empty-callouts {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    padding: 0.75rem;
+    text-align: center;
+    border: 1px dashed var(--border-subtle);
+    border-radius: var(--radius-sm);
+  }
+
+  .callout-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .callout-item {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.35rem 0.45rem;
+    background: rgba(10, 14, 23, 0.55);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+  }
+
+  .callout-item.disabled {
+    opacity: 0.5;
+  }
+
+  .master-render-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 0.85rem;
+    padding: 0.85rem 1rem;
+    background: rgba(16, 185, 129, 0.08);
+    border: 1px solid rgba(16, 185, 129, 0.28);
+    border-radius: var(--radius-sm);
+  }
+
+  .master-opts {
+    display: flex;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+  }
+
+  .opt-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+  }
+
+  .check-pill,
+  .toggle-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.78rem;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .check-pill {
+    padding: 0.45rem 0.7rem;
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .btn-render-master {
+    background: linear-gradient(135deg, #16a34a, #059669);
+    color: #fff;
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 0.65rem 1.25rem;
+    font-size: 0.86rem;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .btn-render-master:disabled,
+  .btn-ai-sm:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .master-success {
+    padding: 0.8rem 1rem;
+    border-radius: var(--radius-sm);
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    font-size: 0.76rem;
+    color: #a7f3d0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.28rem;
+  }
+
+  .ms-head {
+    font-weight: 700;
+    color: #34d399;
+  }
+
+  .yt-kit-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .btn-mini {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    border-radius: var(--radius-sm);
+    padding: 0.3rem 0.6rem;
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .btn-mini.primary {
+    background: rgba(34, 197, 94, 0.22);
+    border-color: rgba(34, 197, 94, 0.5);
+    color: #86efac;
+  }
+
+  .btn-ai-sm {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    background: linear-gradient(135deg, #6366f1, #8b5cf6);
+    color: #fff;
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 0.4rem 0.8rem;
+    font-size: 0.76rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .btn-copy {
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #7dd3fc;
+    border-radius: var(--radius-sm);
+    padding: 0.2rem 0.55rem;
+    font-size: 0.7rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .btn-clear {
+    background: transparent;
+    border: none;
+    color: #fda4af;
+    font-size: 0.7rem;
+    cursor: pointer;
+  }
+
+  .btn-icon {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    border-radius: 4px;
+    padding: 0.22rem 0.42rem;
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+
+  .btn-icon.danger {
+    color: #fda4af;
+  }
+
+  select,
+  input[type='text'],
+  input[type='number'],
+  textarea {
+    background: #0e1320;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    padding: 0.42rem 0.65rem;
+    font-size: 0.8rem;
+    color-scheme: dark;
+    font-family: inherit;
+  }
+
+  textarea {
+    resize: vertical;
+    line-height: 1.45;
+  }
+
+  .spinner {
+    width: 12px;
+    height: 12px;
+    border: 2px solid rgba(255, 255, 255, 0.3);
+    border-top-color: #fff;
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+</style>
