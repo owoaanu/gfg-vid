@@ -40,6 +40,8 @@
   let bgImagePath = '';
   let bgImageDataUrl = '';
   let bgColor = '#12601F';
+  let logoScalePct = 100;
+  let captionFontSize = 50;
   let showDesigner = true;
 
   // Convener Frame Cropper state (normalized 0..1)
@@ -98,6 +100,8 @@
       if (cfg.series_hashtag) seriesHashtag = cfg.series_hashtag;
       if (cfg.short_bg_color) bgColor = cfg.short_bg_color;
       if (cfg.short_subtitle_style) subtitleStyle = cfg.short_subtitle_style;
+      if (cfg.short_logo_scale_pct) logoScalePct = Number(cfg.short_logo_scale_pct);
+      if (cfg.short_caption_font_size) captionFontSize = Number(cfg.short_caption_font_size);
       if (cfg.loudnorm !== undefined) loudnorm = Boolean(cfg.loudnorm);
       if (cfg.org_logo_path) {
         logoPath = cfg.org_logo_path;
@@ -374,6 +378,8 @@
             logoPath,
             bgImagePath,
             bgColor,
+            logoScalePct,
+            captionFontSize,
           });
           return {
             ...res,
@@ -528,6 +534,32 @@
               <span class="path-trunc font-mono">{bgImagePath ? bgImagePath.split('/').pop().split('\\').pop() : 'Built-in green waves'}</span>
             </div>
           </div>
+
+          <label class="field">
+            <div class="slider-label-row">
+              <span>Logo Size</span>
+              <span class="font-mono slider-val">{logoScalePct}%</span>
+            </div>
+            <input type="range" min="60" max="150" step="2" bind:value={logoScalePct} class="scale-slider" />
+          </label>
+
+          <label class="field">
+            <div class="slider-label-row">
+              <span>Caption Size</span>
+              <span class="font-mono slider-val">{captionFontSize}px</span>
+              {#if logoScalePct !== 100 || captionFontSize !== 50}
+                <button
+                  type="button"
+                  class="btn-clear-sm"
+                  on:click={() => { logoScalePct = 100; captionFontSize = 50; }}
+                  title="Reset Logo Size and Caption Size to exact sample defaults"
+                >
+                  Reset
+                </button>
+              {/if}
+            </div>
+            <input type="range" min="36" max="64" step="1" bind:value={captionFontSize} class="scale-slider" />
+          </label>
         </div>
       </div>
 
@@ -554,8 +586,11 @@
             </svg>
           {/if}
 
-          <!-- Top Org Logo -->
-          <div class="pv-logo-zone">
+          <!-- Top Org Logo (Base 135x28 centered at y=61.75px = 247/4, scaled cleanly by logoScalePct) -->
+          <div
+            class="pv-logo-zone"
+            style="transform: translate(-50%, -50%) scale({logoScalePct / 100});"
+          >
             {#if logoDataUrl}
               <img src={logoDataUrl} alt="Org Logo" class="pv-logo-img" />
             {:else}
@@ -567,16 +602,16 @@
           </div>
 
           <!-- Top Episode Tag -->
-          <div class="pv-ep-tag">{displayTag}</div>
+          <div class="pv-ep-tag" style="font-size: {displayTag.length > 26 ? 13.5 : 16}px;">{displayTag}</div>
 
-          <!-- Center White Polaroid Card -->
+          <!-- Center Seamless White Card -->
           <div class="pv-white-card">
             <div class="pv-video-slot">
-              <canvas bind:this={previewCanvasEl} width="231" height="140" class="pv-video-canvas"></canvas>
+              <canvas bind:this={previewCanvasEl} width="231" height="130" class="pv-video-canvas"></canvas>
             </div>
             <div class="pv-subtitle-slot">
               {#if burnCaptions}
-                <p class="pv-sub-text">
+                <p class="pv-sub-text" style="font-size: {(captionFontSize / 4).toFixed(1)}px;">
                   {#if subtitleStyle === 'highlight'}
                     {#each sampleWords as w, wi}
                       <span style={wi === 3 ? `color: ${bgColor};` : ''}>{w} </span>
@@ -592,7 +627,7 @@
           </div>
 
           <!-- Bottom Episode Title -->
-          <div class="pv-ep-title">{displayCardTitle}</div>
+          <div class="pv-ep-title" style="font-size: {displayCardTitle.length > 26 ? 11.5 : 12.5}px;">{displayCardTitle}</div>
         </div>
       </div>
     </div>
@@ -1007,15 +1042,35 @@
     pointer-events: none;
   }
 
+  .slider-label-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .slider-val {
+    color: var(--accent-cyan);
+    font-size: 0.72rem;
+    margin-left: auto;
+  }
+
+  .scale-slider {
+    width: 100%;
+    accent-color: #22c55e;
+    cursor: pointer;
+    height: 18px;
+  }
+
   .pv-logo-zone {
     position: absolute;
-    top: 34px;
-    left: 35px;
-    width: 200px;
-    height: 44px;
+    top: 61.75px;
+    left: 50%;
+    width: 135px;
+    height: 28px;
     display: flex;
     align-items: center;
     justify-content: center;
+    transform-origin: center center;
     z-index: 2;
   }
 
@@ -1028,46 +1083,48 @@
   .pv-logo-fallback {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     color: #fff;
     font-weight: 800;
-    font-size: 0.72rem;
-    line-height: 1.1;
+    font-size: 0.62rem;
+    line-height: 1.05;
   }
 
   .pv-emblem {
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
     background: #fff;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: 0.8rem;
+    font-size: 0.72rem;
+    flex-shrink: 0;
   }
 
   .pv-ep-tag {
     position: absolute;
-    top: 96px;
-    left: 12px;
-    right: 12px;
+    top: 109px;
+    left: 10px;
+    right: 10px;
     text-align: center;
-    color: #eaf4ea;
-    font-size: 0.8rem;
+    color: #d4efd4;
+    font-size: 16px;
     font-weight: 700;
     font-style: italic;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.55px;
+    line-height: 1.1;
     z-index: 2;
   }
 
   .pv-white-card {
     position: absolute;
     left: 14px;
-    top: 129px;
+    top: 138.5px;
     width: 242px;
-    height: 261px;
+    height: 231.25px;
     background: #f4f4f0;
-    border-radius: 2px;
+    border-radius: 1px;
     display: flex;
     flex-direction: column;
     z-index: 2;
@@ -1077,7 +1134,7 @@
   .pv-video-slot {
     margin: 5.5px 5.5px 0 5.5px;
     width: 231px;
-    height: 140px;
+    height: 130px;
     background: #14181f;
     overflow: hidden;
     flex-shrink: 0;
@@ -1091,8 +1148,7 @@
 
   .pv-subtitle-slot {
     flex: 1;
-    border-top: 1px solid #e5e5df;
-    padding: 8px 12px;
+    padding: 6px 14px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1102,9 +1158,9 @@
   .pv-sub-text {
     margin: 0;
     color: #111111;
-    font-size: 0.68rem;
-    font-weight: 700;
-    line-height: 1.32;
+    font-size: 12.5px;
+    font-weight: 800;
+    line-height: 1.24;
   }
 
   .pv-sub-off {
@@ -1114,16 +1170,16 @@
 
   .pv-ep-title {
     position: absolute;
-    top: 414px;
-    left: 12px;
-    right: 12px;
+    top: 391px;
+    left: 10px;
+    right: 10px;
     text-align: center;
-    color: #eaf4ea;
-    font-size: 0.72rem;
+    color: #d4efd4;
+    font-size: 12.5px;
     font-weight: 700;
     font-style: italic;
-    letter-spacing: 0.04em;
-    line-height: 1.25;
+    letter-spacing: 0.45px;
+    line-height: 1.2;
     z-index: 2;
   }
 

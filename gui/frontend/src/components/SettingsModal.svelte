@@ -26,7 +26,9 @@
     org_logo_path: '',
     short_bg_image_path: '',
     short_bg_color: '#12601F',
-    short_subtitle_style: 'static'
+    short_subtitle_style: 'static',
+    short_logo_scale_pct: 100,
+    short_caption_font_size: 50
   };
 
   let showApiKey = false;

@@ -69,6 +69,7 @@ pub struct ShortRenderConfig {
     pub layout: ShortLayout,
     pub burn_captions: bool,
     pub subtitle_style: SubtitleStyle,
+    pub caption_font_size: u32,
     pub loudnorm: bool,
     pub crop: Option<CropRect>,
     pub branded_card: Option<BrandedCardConfig>,
@@ -80,6 +81,7 @@ impl Default for ShortRenderConfig {
             layout: ShortLayout::BrandedCard,
             burn_captions: true,
             subtitle_style: SubtitleStyle::Static,
+            caption_font_size: 50,
             loudnorm: true,
             crop: None,
             branded_card: None,
@@ -290,15 +292,19 @@ fn wrap_ass_words(words: &[String], max_line_chars: usize, highlight_idx: Option
 }
 
 /// Generates crisp, centered ASS subtitles positioned mathematically inside the white rectangle
-/// of the 1080x1920 Branded Short Card (`x=540, y=1328`).
+/// of the 1080x1920 Branded Short Card (`x=540, y=1288`).
 /// Supports both Clean Static Black lines and GFG-Green Active-Word Highlighting!
 pub fn format_branded_card_ass(
     clip_cues: &[NormalizedCue],
     clip_words: &[TimedWord],
     style: SubtitleStyle,
     accent_hex: &str,
+    font_size: u32,
 ) -> String {
     let accent_ass = hex_to_ass_bgr(accent_hex);
+    let clamped_fs = font_size.clamp(32, 72);
+    // Scale character wrap width inversely with font size so text fills ~80% of the 968px card cleanly
+    let max_line_chars = ((830.0 / (clamped_fs as f64 * 0.52)).round() as usize).clamp(22, 42);
 
     let mut out = format!(
         "[Script Info]\n\
@@ -309,16 +315,17 @@ WrapStyle: 2\n\
 ScaledBorderAndShadow: yes\n\n\
 [V4+ Styles]\n\
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-Style: CardSub,DejaVu Sans,46,&H00111111,&H00111111,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,110,110,0,1\n\n\
+Style: CardSub,DejaVu Sans,{fs},&H00111111,&H00111111,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,95,95,0,1\n\n\
 [Events]\n\
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
         w = CARD_WIDTH,
         h = CARD_HEIGHT,
+        fs = clamped_fs,
     );
 
     match style {
         SubtitleStyle::Static => {
-            // Chunk words cleanly (max 14 words or natural cue boundary) so every box looks like 2-3 balanced lines
+            // Chunk words cleanly (up to 18 words per card -> 2-3 balanced lines filling the box)
             for cue in clip_cues {
                 let raw_words: Vec<String> = cue
                     .text
@@ -328,8 +335,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
                 if raw_words.is_empty() {
                     continue;
                 }
-                if raw_words.len() <= 14 {
-                    let wrapped = wrap_ass_words(&raw_words, 28, None, &accent_ass);
+                if raw_words.len() <= 18 {
+                    let wrapped = wrap_ass_words(&raw_words, max_line_chars, None, &accent_ass);
                     out.push_str(&format!(
                         "Dialogue: 0,{},{},CardSub,,0,0,0,,{{\\an5\\pos({},{})}}{}\n",
                         format_ass_ts(cue.start_sec),
@@ -340,13 +347,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
                     ));
                 } else {
                     // Split overly long cues cleanly across evenly timed halves
-                    let chunk_size = 11usize;
+                    let chunk_size = 14usize;
                     let chunks: Vec<&[String]> = raw_words.chunks(chunk_size).collect();
                     let step = (cue.end_sec - cue.start_sec) / chunks.len() as f64;
                     for (ci, ch) in chunks.iter().enumerate() {
                         let cs = cue.start_sec + step * ci as f64;
                         let ce = cue.start_sec + step * (ci + 1) as f64;
-                        let wrapped = wrap_ass_words(ch, 28, None, &accent_ass);
+                        let wrapped = wrap_ass_words(ch, max_line_chars, None, &accent_ass);
                         out.push_str(&format!(
                             "Dialogue: 0,{},{},CardSub,,0,0,0,,{{\\an5\\pos({},{})}}{}\n",
                             format_ass_ts(cs),
@@ -360,7 +367,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
             }
         }
         SubtitleStyle::Highlight => {
-            // Group TimedWords into crisp 9-word chunks (2-3 balanced lines) and highlight each spoken word in GFG Green
+            // Group TimedWords into crisp up-to-12-word chunks (2-3 balanced lines) and highlight each spoken word in GFG Green
             let words = if !clip_words.is_empty() {
                 clip_words.to_vec()
             } else {
@@ -370,11 +377,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
             let mut idx = 0usize;
             while idx < words.len() {
                 let mut end_idx = (idx + 1).min(words.len());
-                while end_idx < words.len() && (end_idx - idx) < 10 {
+                while end_idx < words.len() && (end_idx - idx) < 12 {
                     let prev_word = &words[end_idx - 1].word;
                     let gap = words[end_idx].start_sec - words[end_idx - 1].end_sec;
-                    // Break naturally at sentence endings or pauses >= 0.6s once we have at least 4 words
-                    if (end_idx - idx) >= 4
+                    // Break naturally at sentence endings or pauses >= 0.6s once we have at least 5 words
+                    if (end_idx - idx) >= 5
                         && (prev_word.ends_with('.')
                             || prev_word.ends_with('?')
                             || prev_word.ends_with('!')
@@ -398,7 +405,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
                     if w_end <= w_start {
                         continue;
                     }
-                    let wrapped = wrap_ass_words(&group_strings, 28, Some(wi), &accent_ass);
+                    let wrapped = wrap_ass_words(&group_strings, max_line_chars, Some(wi), &accent_ass);
                     out.push_str(&format!(
                         "Dialogue: 0,{},{},CardSub,,0,0,0,,{{\\an5\\pos({},{})}}{}\n",
                         format_ass_ts(w_start),
@@ -756,7 +763,13 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
                     .as_ref()
                     .map(|c| c.accent_color.as_str())
                     .unwrap_or("#12601F");
-                format_branded_card_ass(&clip_cues, &clip_words, config.subtitle_style, accent)
+                format_branded_card_ass(
+                    &clip_cues,
+                    &clip_words,
+                    config.subtitle_style,
+                    accent,
+                    config.caption_font_size,
+                )
             } else {
                 let (w, h) = config.layout.dimensions();
                 format_ass(&clip_cues, w, h)
@@ -885,8 +898,8 @@ mod tests {
         let (fg, v, a) =
             build_short_filtergraph(&sub, ShortLayout::BrandedCard, crop, None, true);
         assert!(fg.contains("crop=iw*0.26000:ih*0.35000:iw*0.72000:ih*0.15000[v_cropped]"));
-        assert!(fg.contains("scale=924:560:force_original_aspect_ratio=increase,crop=924:560"));
-        assert!(fg.contains("[1:v][v_slot]overlay=78:537:shortest=1[v_framed]"));
+        assert!(fg.contains("scale=924:520:force_original_aspect_ratio=increase,crop=924:520"));
+        assert!(fg.contains("[1:v][v_slot]overlay=78:576:shortest=1[v_framed]"));
         assert!(fg.contains("loudnorm=I=-14:TP=-1.5:LRA=11[a_norm]"));
         assert_eq!(v, "[v_framed]");
         assert_eq!(a, "[a_norm]");
@@ -902,12 +915,14 @@ mod tests {
             speaker: "".into(),
             text: "So don't ignore the present for something futuristic.".into(),
         }];
-        let ass_static = format_branded_card_ass(&cues, &[], SubtitleStyle::Static, "#12601F");
-        assert!(ass_static.contains("Style: CardSub"));
-        assert!(ass_static.contains("\\pos(540,1328)"));
+        let ass_static =
+            format_branded_card_ass(&cues, &[], SubtitleStyle::Static, "#12601F", 50);
+        assert!(ass_static.contains("Style: CardSub,DejaVu Sans,50"));
+        assert!(ass_static.contains("\\pos(540,1288)"));
         assert!(ass_static.contains("So don't ignore"));
 
-        let ass_hl = format_branded_card_ass(&cues, &[], SubtitleStyle::Highlight, "#12601F");
+        let ass_hl =
+            format_branded_card_ass(&cues, &[], SubtitleStyle::Highlight, "#12601F", 50);
         assert!(ass_hl.contains("{\\c&H001F6012&}"));
         assert!(ass_hl.lines().filter(|l| l.starts_with("Dialogue:")).count() >= 8);
     }

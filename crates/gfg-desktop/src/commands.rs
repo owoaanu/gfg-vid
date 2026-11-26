@@ -775,6 +775,8 @@ pub async fn render_shorts(
     logo_path: Option<String>,
     bg_image_path: Option<String>,
     bg_color: Option<String>,
+    logo_scale_pct: Option<u32>,
+    caption_font_size: Option<u32>,
 ) -> Result<RenderShortsResponse, String> {
     let store = StateStore::default();
     let state = store
@@ -864,10 +866,18 @@ pub async fn render_shorts(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| app_settings.project_name.clone());
 
+    let chosen_logo_scale = logo_scale_pct
+        .unwrap_or(app_settings.short_logo_scale_pct)
+        .clamp(60, 150);
+    let chosen_caption_fs = caption_font_size
+        .unwrap_or(app_settings.short_caption_font_size)
+        .clamp(32, 72);
+
     let render_cfg = ShortRenderConfig {
         layout: layout_enum,
         burn_captions: use_captions,
         subtitle_style: sub_style,
+        caption_font_size: chosen_caption_fs,
         loudnorm: use_loudnorm,
         crop: effective_crop,
         branded_card: Some(BrandedCardConfig {
@@ -879,6 +889,7 @@ pub async fn render_shorts(
             tag_text: ep_tag,
             episode_title: title_for_card,
             accent_color: chosen_bg_color,
+            logo_scale_pct: chosen_logo_scale,
         }),
     };
 
@@ -1451,6 +1462,14 @@ fn default_short_subtitle_style() -> String {
     "static".to_string()
 }
 
+fn default_short_logo_scale_pct() -> u32 {
+    100
+}
+
+fn default_short_caption_font_size() -> u32 {
+    50
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub project_name: String,
@@ -1482,6 +1501,10 @@ pub struct AppSettings {
     pub short_bg_color: String,
     #[serde(default = "default_short_subtitle_style")]
     pub short_subtitle_style: String,
+    #[serde(default = "default_short_logo_scale_pct")]
+    pub short_logo_scale_pct: u32,
+    #[serde(default = "default_short_caption_font_size")]
+    pub short_caption_font_size: u32,
 }
 
 impl Default for AppSettings {
@@ -1509,6 +1532,8 @@ impl Default for AppSettings {
             short_bg_image_path: String::new(),
             short_bg_color: default_short_bg_color(),
             short_subtitle_style: default_short_subtitle_style(),
+            short_logo_scale_pct: default_short_logo_scale_pct(),
+            short_caption_font_size: default_short_caption_font_size(),
         }
     }
 }

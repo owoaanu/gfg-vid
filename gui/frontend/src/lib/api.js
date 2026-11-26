@@ -241,6 +241,8 @@ export async function renderShorts(episodeId, options = {}) {
     logoPath: options.logoPath || null,
     bgImagePath: options.bgImagePath || null,
     bgColor: options.bgColor || null,
+    logoScalePct: options.logoScalePct !== undefined ? Number(options.logoScalePct) : null,
+    captionFontSize: options.captionFontSize !== undefined ? Number(options.captionFontSize) : null,
   });
 }
 

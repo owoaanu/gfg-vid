@@ -15,21 +15,25 @@ static FONT_DB: LazyLock<fontdb::Database> = LazyLock::new(|| {
     db
 });
 
-// Canonical 9:16 Branded Short Card geometry (1080 x 1920)
+// Canonical 9:16 Branded Short Card geometry (1080 x 1920), matched to GFG sample proportions
 pub const CARD_WIDTH: u32 = 1080;
 pub const CARD_HEIGHT: u32 = 1920;
 pub const CARD_OUTER_X: u32 = 56;
-pub const CARD_OUTER_Y: u32 = 515;
+pub const CARD_OUTER_Y: u32 = 554;
 pub const CARD_OUTER_W: u32 = 968;
-pub const CARD_OUTER_H: u32 = 1045;
+pub const CARD_OUTER_H: u32 = 925;
 pub const VIDEO_SLOT_X: u32 = 78;
-pub const VIDEO_SLOT_Y: u32 = 537;
+pub const VIDEO_SLOT_Y: u32 = 576;
 pub const VIDEO_SLOT_W: u32 = 924;
-pub const VIDEO_SLOT_H: u32 = 560;
-pub const SUB_BOX_TOP: u32 = 1097;
-pub const SUB_BOX_BOTTOM: u32 = 1560;
+pub const VIDEO_SLOT_H: u32 = 520;
+pub const SUB_BOX_TOP: u32 = 1096;
+pub const SUB_BOX_BOTTOM: u32 = 1479;
 pub const SUB_CENTER_X: u32 = 540;
-pub const SUB_CENTER_Y: u32 = 1328;
+pub const SUB_CENTER_Y: u32 = 1288;
+
+fn default_logo_scale_pct() -> u32 {
+    100
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrandedCardConfig {
@@ -41,6 +45,8 @@ pub struct BrandedCardConfig {
     pub tag_text: String,
     pub episode_title: String,
     pub accent_color: String,
+    #[serde(default = "default_logo_scale_pct")]
+    pub logo_scale_pct: u32,
 }
 
 impl Default for BrandedCardConfig {
@@ -54,6 +60,7 @@ impl Default for BrandedCardConfig {
             tag_text: "#MRG1010 - EPISODE 1".to_string(),
             episode_title: "EPISODE TITLE".to_string(),
             accent_color: "#12601F".to_string(),
+            logo_scale_pct: default_logo_scale_pct(),
         }
     }
 }
@@ -257,48 +264,59 @@ pub fn build_branded_short_card_svg(config: &BrandedCardConfig) -> String {
     };
 
     // Top logo layer: custom PNG/JPG/SVG file if provided, else clean white circular emblem + stacked org wordmark
+    // Base footprint at 100% scale matches sample: 540x112 centered at (540, 247)
+    let logo_scale = (config.logo_scale_pct.clamp(60, 150) as f64) / 100.0;
+    let logo_w = 540.0 * logo_scale;
+    let logo_h = 112.0 * logo_scale;
+    let logo_x = 540.0 - logo_w / 2.0;
+    let logo_y = 247.0 - logo_h / 2.0;
+
     let logo_layer = if let Some(ref logo_p) = config.logo_path {
         if !logo_p.trim().is_empty() && Path::new(logo_p).exists() {
             if let Ok(data_uri) = read_image_file_as_data_url(logo_p) {
                 format!(
-                    r#"<image href="{uri}" x="140" y="135" width="800" height="175" preserveAspectRatio="xMidYMid meet"/>"#,
-                    uri = data_uri
+                    r#"<image href="{uri}" x="{lx:.1}" y="{ly:.1}" width="{lw:.1}" height="{lh:.1}" preserveAspectRatio="xMidYMid meet"/>"#,
+                    uri = data_uri,
+                    lx = logo_x,
+                    ly = logo_y,
+                    lw = logo_w,
+                    lh = logo_h,
                 )
             } else {
-                default_org_wordmark(&config.org_name)
+                default_org_wordmark(&config.org_name, logo_scale)
             }
         } else {
-            default_org_wordmark(&config.org_name)
+            default_org_wordmark(&config.org_name, logo_scale)
         }
     } else {
-        default_org_wordmark(&config.org_name)
+        default_org_wordmark(&config.org_name, logo_scale)
     };
 
-    // Episode tag (`#MRG1010 - EPISODE 4`)
+    // Episode tag (`#MRG1010 - EPISODE 4`) — matched to sample (y=437..484, bold italic mint-white #D4EFD4)
     let tag_upper = config.tag_text.trim().to_uppercase();
-    let tag_font_size = if tag_upper.chars().count() > 26 { 46 } else { 54 };
+    let tag_font_size = if tag_upper.chars().count() > 26 { 54 } else { 64 };
 
-    // Bottom Episode Title (auto-wrapped to 1 or 2 crisp lines)
-    let title_lines = wrap_title_lines(&config.episode_title, 28);
+    // Bottom Episode Title (auto-wrapped to 1 or 2 crisp lines, positioned ~87px below card bottom y=1479)
+    let title_lines = wrap_title_lines(&config.episode_title, 30);
     let title_font_size = if title_lines.len() == 1 {
-        if title_lines[0].chars().count() > 24 {
-            42
+        if title_lines[0].chars().count() > 26 {
+            46
         } else {
-            48
+            50
         }
     } else {
-        40
+        42
     };
     let title_svg = if title_lines.len() == 1 {
         format!(
-            r##"<text x="540" y="1700" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#EAF4EA" letter-spacing="1.8">{t}</text>"##,
+            r##"<text x="540" y="1600" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#D4EFD4" letter-spacing="1.8">{t}</text>"##,
             fs = title_font_size,
             t = html_escape(&title_lines[0])
         )
     } else {
         format!(
-            r##"<text x="540" y="1675" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#EAF4EA" letter-spacing="1.6">{t1}</text>
-  <text x="540" y="1730" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#EAF4EA" letter-spacing="1.6">{t2}</text>"##,
+            r##"<text x="540" y="1586" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#D4EFD4" letter-spacing="1.6">{t1}</text>
+  <text x="540" y="1640" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#D4EFD4" letter-spacing="1.6">{t2}</text>"##,
             fs = title_font_size,
             t1 = html_escape(&title_lines[0]),
             t2 = html_escape(&title_lines[1]),
@@ -314,14 +332,12 @@ pub fn build_branded_short_card_svg(config: &BrandedCardConfig) -> String {
   {logo_layer}
 
   <!-- 3. Top Episode Number Tag -->
-  <text x="540" y="438" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{tag_fs}" font-weight="700" font-style="italic" fill="#EAF4EA" letter-spacing="2.0">{tag}</text>
+  <text x="540" y="482" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{tag_fs}" font-weight="700" font-style="italic" fill="#D4EFD4" letter-spacing="2.2">{tag}</text>
 
-  <!-- 4. Center White Polaroid Card (Video Border + Subtitle Box) -->
-  <rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="4" fill="#F4F4F0"/>
+  <!-- 4. Seamless Center White Card (Thin Video Border + Generous Subtitle Box) -->
+  <rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="2" fill="#F4F4F0"/>
   <!-- Video placeholder dark matte inside thin white border -->
   <rect x="{vx}" y="{vy}" width="{vw}" height="{vh}" fill="#14181F"/>
-  <!-- Subtle divider line between video frame padding and subtitle block -->
-  <line x1="{cx}" y1="{sub_top}" x2="{cx_end}" y2="{sub_top}" stroke="#E5E5DF" stroke-width="2"/>
 
   <!-- 5. Bottom Episode Title -->
   {title_svg}
@@ -341,8 +357,6 @@ pub fn build_branded_short_card_svg(config: &BrandedCardConfig) -> String {
         vy = VIDEO_SLOT_Y,
         vw = VIDEO_SLOT_W,
         vh = VIDEO_SLOT_H,
-        sub_top = SUB_BOX_TOP,
-        cx_end = CARD_OUTER_X + CARD_OUTER_W,
         title_svg = title_svg,
     )
 }
@@ -368,7 +382,7 @@ fn default_organic_wave_bg(bg_color: &str, wave_color: &str) -> String {
     )
 }
 
-fn default_org_wordmark(org_name: &str) -> String {
+fn default_org_wordmark(org_name: &str, scale: f64) -> String {
     let trimmed = if org_name.trim().is_empty() {
         "God-First Generation"
     } else {
@@ -384,18 +398,23 @@ fn default_org_wordmark(org_name: &str) -> String {
 
     if line2.is_empty() {
         format!(
-            r##"<text x="540" y="235" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="62" font-weight="800" fill="#FFFFFF">{l1}</text>"##,
+            r##"<g transform="translate(540, 247) scale({s:.3})">
+    <text x="0" y="18" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="56" font-weight="800" fill="#FFFFFF">{l1}</text>
+  </g>"##,
+            s = scale,
             l1 = html_escape(&line1)
         )
     } else {
+        // Total visual footprint ~520x110 centered around (540, 247) at scale=1.0
         format!(
-            r##"<g transform="translate(265, 160)">
-    <circle cx="58" cy="58" r="56" fill="#FFFFFF"/>
-    <circle cx="58" cy="58" r="46" fill="none" stroke="#12601F" stroke-width="5"/>
-    <path d="M58 96 L58 40 M58 64 L36 46 M58 56 L80 40 M58 44 L44 30 M58 44 L72 30" stroke="#12601F" stroke-width="6" stroke-linecap="round"/>
-    <text x="142" y="54" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="56" font-weight="800" fill="#FFFFFF">{l1}</text>
-    <text x="142" y="108" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="56" font-weight="800" fill="#FFFFFF">{l2}</text>
+            r##"<g transform="translate(540, 247) scale({s:.3}) translate(-255, -55)">
+    <circle cx="54" cy="55" r="53" fill="#FFFFFF"/>
+    <circle cx="54" cy="55" r="44" fill="none" stroke="#12601F" stroke-width="5"/>
+    <path d="M54 90 L54 38 M54 60 L34 44 M54 54 L74 38 M54 42 L41 29 M54 42 L67 29" stroke="#12601F" stroke-width="6" stroke-linecap="round"/>
+    <text x="132" y="50" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="50" font-weight="800" fill="#FFFFFF">{l1}</text>
+    <text x="132" y="100" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="50" font-weight="800" fill="#FFFFFF">{l2}</text>
   </g>"##,
+            s = scale,
             l1 = html_escape(&line1),
             l2 = html_escape(&line2),
         )
