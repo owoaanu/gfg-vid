@@ -9,9 +9,10 @@ use crate::assets::{
     render_branded_short_card_png, BrandedCardConfig, CARD_HEIGHT, CARD_WIDTH, SUB_CENTER_X,
     SUB_CENTER_Y, VIDEO_SLOT_H, VIDEO_SLOT_W, VIDEO_SLOT_X, VIDEO_SLOT_Y,
 };
+use crate::audio::AudioAnalyzer;
 use crate::gemini::{call_gemini_json, DEFAULT_GEMINI_MODEL};
 use crate::media::apply_no_window;
-use crate::models::{CropRect, ShortClip, TimedWord};
+use crate::models::{CropRect, CutSegment, ShortClip, TimedWord};
 use crate::render::escape_ffmpeg_filter_path;
 use crate::timeline::{format_ass, format_srt, map_source_time_to_timeline};
 use crate::vtt::{generate_editorial_transcript_text, parse_timestamp_to_seconds, NormalizedCue};
@@ -71,6 +72,13 @@ pub struct ShortRenderConfig {
     pub subtitle_style: SubtitleStyle,
     pub caption_font_size: u32,
     pub loudnorm: bool,
+    /// When true, applies tighter Short-form cut padding (0.08s) and trims internal silences >= 0.60s
+    /// on top of every approved main-video technical/semantic/custom cut.
+    pub tight_pacing: bool,
+    /// When true, applies a subtle alternating 100% <-> 108% punch-in zoom across internal jump-cuts.
+    pub punch_in_zoom: bool,
+    /// Main-video boundary padding (used when `tight_pacing` is false).
+    pub main_padding_sec: f64,
     pub crop: Option<CropRect>,
     pub branded_card: Option<BrandedCardConfig>,
 }
@@ -83,6 +91,9 @@ impl Default for ShortRenderConfig {
             subtitle_style: SubtitleStyle::Static,
             caption_font_size: 50,
             loudnorm: true,
+            tight_pacing: true,
+            punch_in_zoom: true,
+            main_padding_sec: 0.25,
             crop: None,
             branded_card: None,
         }
@@ -168,6 +179,235 @@ pub fn extract_cues_for_edited_window(
     out
 }
 
+/// Resolves a ShortClip's true `[source_start, source_end]` window in raw source-media seconds.
+/// Prefers persisted `source_start_sec`/`source_end_sec` anchors so subsequent main-timeline
+/// cut edits never cause Short windows to drift.
+pub fn resolve_short_source_window(
+    clip: &ShortClip,
+    main_keeps: &[(f64, f64)],
+) -> Option<(f64, f64)> {
+    if let (Some(s), Some(e)) = (clip.source_start_sec, clip.source_end_sec) {
+        if e > s + 0.1 {
+            return Some((s, e));
+        }
+    }
+    let s = map_edited_time_to_source(clip.start_sec, main_keeps)?;
+    let e = map_edited_time_to_source(clip.end_sec, main_keeps)?;
+    if e > s + 0.1 {
+        Some((s, e))
+    } else {
+        None
+    }
+}
+
+/// Computes the exact surviving source-media keep sub-ranges inside `[src_start, src_end]`,
+/// inheriting EVERY approved main-video cut (technical, semantic, custom) plus optional
+/// Short-mode extra silences (`>= 0.60s`), with non-cancelling padding so short filler/stutter
+/// cuts are never erased by padding.
+/// Returns `(surviving_subranges, cuts_applied_count)`.
+pub fn compute_short_subranges(
+    approved_cuts: &[CutSegment],
+    extra_silences: &[CutSegment],
+    src_start: f64,
+    src_end: f64,
+    main_padding_sec: f64,
+    tight_pacing: bool,
+) -> (Vec<(f64, f64)>, usize) {
+    if src_end <= src_start {
+        return (Vec::new(), 0);
+    }
+
+    let base_pad = if tight_pacing {
+        0.08
+    } else {
+        main_padding_sec.max(0.0)
+    };
+    let mut padded_cuts: Vec<(f64, f64)> = Vec::new();
+
+    for cut in approved_cuts.iter().chain(extra_silences.iter()) {
+        if !cut.approved {
+            continue;
+        }
+        // Only consider cuts overlapping our Short's source window
+        if cut.end_sec <= src_start || cut.start_sec >= src_end {
+            continue;
+        }
+        let dur = (cut.end_sec - cut.start_sec).max(0.0);
+        // Never allow padding to erase short filler/stutter cuts (< 1.0s): cap pad at 25% of cut length
+        let eff_pad = base_pad.min(dur * 0.25);
+        let c_start = (cut.start_sec + eff_pad).max(src_start);
+        let c_end = (cut.end_sec - eff_pad).min(src_end);
+        if c_end - c_start >= 0.05 {
+            padded_cuts.push((c_start, c_end));
+        }
+    }
+
+    if padded_cuts.is_empty() {
+        return (
+            vec![(
+                (src_start * 1000.0).round() / 1000.0,
+                (src_end * 1000.0).round() / 1000.0,
+            )],
+            0,
+        );
+    }
+
+    padded_cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    let (mut cur_s, mut cur_e) = padded_cuts[0];
+    for (ns, ne) in padded_cuts.into_iter().skip(1) {
+        if ns <= cur_e + 0.04 {
+            cur_e = cur_e.max(ne);
+        } else {
+            merged.push((cur_s, cur_e));
+            cur_s = ns;
+            cur_e = ne;
+        }
+    }
+    merged.push((cur_s, cur_e));
+
+    let cuts_applied = merged.len();
+    let mut keeps: Vec<(f64, f64)> = Vec::new();
+    let mut cursor = src_start;
+    let min_seg = 0.12;
+
+    for (cs, ce) in merged {
+        if cs > cursor && (cs - cursor) >= min_seg {
+            keeps.push((
+                (cursor * 1000.0).round() / 1000.0,
+                (cs * 1000.0).round() / 1000.0,
+            ));
+        }
+        cursor = cursor.max(ce);
+    }
+    if src_end > cursor && (src_end - cursor) >= min_seg {
+        keeps.push((
+            (cursor * 1000.0).round() / 1000.0,
+            (src_end * 1000.0).round() / 1000.0,
+        ));
+    }
+
+    (keeps, cuts_applied)
+}
+
+/// Maps source-media words (exact `.words.json` or proportionally split raw `.vtt` cues)
+/// STRICTLY through the Short's surviving `subranges`, dropping every word whose midpoint
+/// falls inside an approved silence, filler, or semantic cut!
+/// Returns zero-based `TimedWord`s aligned to the exact rendered Short timeline.
+pub fn extract_words_for_source_subranges(
+    source_words: Option<&[TimedWord]>,
+    raw_cues: &[NormalizedCue],
+    subranges: &[(f64, f64)],
+) -> Vec<TimedWord> {
+    if subranges.is_empty() {
+        return Vec::new();
+    }
+
+    // Build source-space timed words (preferring exact Groq Whisper .words.json)
+    let raw_words: Vec<TimedWord> = if let Some(words) = source_words {
+        if !words.is_empty() {
+            words.to_vec()
+        } else {
+            synthesize_source_words_from_cues(raw_cues)
+        }
+    } else {
+        synthesize_source_words_from_cues(raw_cues)
+    };
+
+    let mut mapped = Vec::new();
+    for w in &raw_words {
+        let mid = (w.start_sec + w.end_sec) * 0.5;
+        let mut accum = 0.0;
+        for &(ks, ke) in subranges {
+            let seg_dur = (ke - ks).max(0.0);
+            if mid >= ks && mid <= ke {
+                let s = ((accum + (w.start_sec.max(ks) - ks)) * 1000.0).round() / 1000.0;
+                let e = ((accum + (w.end_sec.min(ke) - ks)).max(accum + (w.start_sec.max(ks) - ks) + 0.03)
+                    * 1000.0)
+                    .round()
+                    / 1000.0;
+                mapped.push(TimedWord {
+                    word: w.word.clone(),
+                    start_sec: s,
+                    end_sec: e,
+                });
+                break;
+            }
+            accum += seg_dur;
+        }
+    }
+    mapped
+}
+
+fn synthesize_source_words_from_cues(cues: &[NormalizedCue]) -> Vec<TimedWord> {
+    let mut synthetic = Vec::new();
+    for cue in cues {
+        let words: Vec<&str> = cue.text.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let total_chars: usize = words.iter().map(|w| w.chars().count().max(1)).sum();
+        let dur = (cue.end_sec - cue.start_sec).max(0.05);
+        let mut cursor = cue.start_sec;
+        for w in words {
+            let weight = w.chars().count().max(1) as f64 / total_chars.max(1) as f64;
+            let w_dur = (dur * weight).max(0.03);
+            let next = (cursor + w_dur).min(cue.end_sec);
+            synthetic.push(TimedWord {
+                word: w.to_string(),
+                start_sec: (cursor * 1000.0).round() / 1000.0,
+                end_sec: (next.max(cursor + 0.02) * 1000.0).round() / 1000.0,
+            });
+            cursor = next;
+        }
+    }
+    synthetic
+}
+
+/// Groups zero-based surviving `TimedWord`s into balanced subtitle cues (for Static captions & `.srt`)
+/// breaking naturally at punctuation (`.`, `?`, `!`) or pauses >= 0.55s.
+pub fn group_words_to_cues(words: &[TimedWord], max_words: usize) -> Vec<NormalizedCue> {
+    let mut cues = Vec::new();
+    let cap = max_words.max(4);
+    let mut idx = 0usize;
+
+    while idx < words.len() {
+        let mut end_idx = (idx + 1).min(words.len());
+        while end_idx < words.len() && (end_idx - idx) < cap {
+            let prev = &words[end_idx - 1].word;
+            let gap = words[end_idx].start_sec - words[end_idx - 1].end_sec;
+            if (end_idx - idx) >= 4
+                && (prev.ends_with('.')
+                    || prev.ends_with('?')
+                    || prev.ends_with('!')
+                    || gap >= 0.55)
+            {
+                break;
+            }
+            end_idx += 1;
+        }
+        let group = &words[idx..end_idx];
+        let start = group.first().map(|w| w.start_sec).unwrap_or(0.0);
+        let end = group.last().map(|w| w.end_sec).unwrap_or(start + 0.2);
+        let text = group
+            .iter()
+            .map(|w| w.word.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        cues.push(NormalizedCue {
+            index: cues.len() + 1,
+            start_sec: start,
+            end_sec: end.max(start + 0.05),
+            duration_sec: ((end - start).max(0.05) * 1000.0).round() / 1000.0,
+            speaker: String::new(),
+            text,
+        });
+        idx = end_idx;
+    }
+
+    cues
+}
+
 /// Maps source word-level timestamps through `keeps` and slices them into zero-based Short time.
 /// Falls back to proportional word distribution across `clip_cues` if no raw word timings exist.
 pub fn extract_words_for_edited_window(
@@ -204,29 +444,7 @@ pub fn extract_words_for_edited_window(
         }
     }
 
-    // Proportional fallback for manual .vtt files without .words.json
-    let mut synthetic = Vec::new();
-    for cue in clip_cues {
-        let words: Vec<&str> = cue.text.split_whitespace().collect();
-        if words.is_empty() {
-            continue;
-        }
-        let total_chars: usize = words.iter().map(|w| w.chars().count().max(1)).sum();
-        let dur = (cue.end_sec - cue.start_sec).max(0.05);
-        let mut cursor = cue.start_sec;
-        for w in words {
-            let weight = w.chars().count().max(1) as f64 / total_chars.max(1) as f64;
-            let w_dur = (dur * weight).max(0.03);
-            let next = (cursor + w_dur).min(cue.end_sec);
-            synthetic.push(TimedWord {
-                word: w.to_string(),
-                start_sec: (cursor * 1000.0).round() / 1000.0,
-                end_sec: (next.max(cursor + 0.02) * 1000.0).round() / 1000.0,
-            });
-            cursor = next;
-        }
-    }
-    synthetic
+    synthesize_source_words_from_cues(clip_cues)
 }
 
 fn hex_to_ass_bgr(hex: &str) -> String {
@@ -325,8 +543,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
 
     match style {
         SubtitleStyle::Static => {
-            // Chunk words cleanly (up to 18 words per card -> 2-3 balanced lines filling the box)
-            for cue in clip_cues {
+            // Rebuild Static captions strictly from filtered surviving `clip_words` when available
+            // so words belonging to removed silences/fillers/semantic cuts NEVER appear on screen.
+            let source_cues = if !clip_words.is_empty() {
+                group_words_to_cues(clip_words, 14)
+            } else {
+                clip_cues.to_vec()
+            };
+            for cue in &source_cues {
                 let raw_words: Vec<String> = cue
                     .text
                     .split_whitespace()
@@ -346,7 +570,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
                         wrapped
                     ));
                 } else {
-                    // Split overly long cues cleanly across evenly timed halves
                     let chunk_size = 14usize;
                     let chunks: Vec<&[String]> = raw_words.chunks(chunk_size).collect();
                     let step = (cue.end_sec - cue.start_sec) / chunks.len() as f64;
@@ -534,6 +757,8 @@ Cleaned Post-Cut Transcript:
                     start_sec: (start_sec * 1000.0).round() / 1000.0,
                     end_sec: (end_sec * 1000.0).round() / 1000.0,
                     duration_sec: dur,
+                    source_start_sec: None,
+                    source_end_sec: None,
                     selected: true,
                 });
             }
@@ -550,21 +775,88 @@ Cleaned Post-Cut Transcript:
 
 /// Builds the FFmpeg `filter_complex` string for rendering a single Short clip from source keep sub-ranges.
 /// When `layout == ShortLayout::BrandedCard`, expects input `1` to be the 1080x1920 Branded Card PNG.
+/// When `punch_in_zoom` is true and there are internal jump-cuts (`n > 1`), applies a subtle
+/// alternating `100% <-> 108%` center punch-in zoom on odd segments to mask jump-cuts cleanly.
 pub fn build_short_filtergraph(
     source_subranges: &[(f64, f64)],
     layout: ShortLayout,
     crop: Option<CropRect>,
     subtitle_ass_path: Option<&Path>,
     loudnorm: bool,
+    punch_in_zoom: bool,
 ) -> (String, String, String) {
     let mut parts: Vec<String> = Vec::new();
     let n = source_subranges.len();
     let fade_sec = 0.010;
 
+    // Optional normalized Convener webcam region crop applied per segment before framing/zoom
+    let crop_chain = crop.and_then(|raw_crop| {
+        let c = raw_crop.clamped();
+        let is_full = c.x <= 0.005 && c.y <= 0.005 && c.w >= 0.99 && c.h >= 0.99;
+        if is_full {
+            None
+        } else {
+            Some(format!(
+                ",crop=iw*{:.5}:ih*{:.5}:iw*{:.5}:ih*{:.5}",
+                c.w, c.h, c.x, c.y
+            ))
+        }
+    });
+
+    // Exact per-segment slot dimensions so `concat` is 100% immune to pixel rounding mismatches
+    let (slot_w, slot_h): (u32, u32) = match layout {
+        ShortLayout::BrandedCard => (VIDEO_SLOT_W, VIDEO_SLOT_H),
+        ShortLayout::VerticalCrop => (1080, 1920),
+        ShortLayout::Square => (1080, 1080),
+        ShortLayout::Landscape => (1920, 1080),
+        ShortLayout::VerticalBlur => (1080, 608),
+    };
+    let zoom_w = (((slot_w as f64) * 1.08 / 2.0).round() as u32) * 2;
+    let zoom_h = (((slot_h as f64) * 1.08 / 2.0).round() as u32) * 2;
+
     for (i, &(s, e)) in source_subranges.iter().enumerate() {
+        let should_zoom = punch_in_zoom && n > 1 && (i % 2 == 1);
+        let crop_str = crop_chain.as_deref().unwrap_or("");
+        let scale_chain = match layout {
+            ShortLayout::Landscape => {
+                if should_zoom {
+                    format!(
+                        ",scale={zw}:{zh}:force_original_aspect_ratio=increase,crop={sw}:{sh},setsar=1",
+                        zw = zoom_w,
+                        zh = zoom_h,
+                        sw = slot_w,
+                        sh = slot_h,
+                    )
+                } else {
+                    format!(
+                        ",scale={sw}:{sh}:force_original_aspect_ratio=decrease,pad={sw}:{sh}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                        sw = slot_w,
+                        sh = slot_h,
+                    )
+                }
+            }
+            _ => {
+                if should_zoom {
+                    format!(
+                        ",scale={zw}:{zh}:force_original_aspect_ratio=increase,crop={sw}:{sh},setsar=1",
+                        zw = zoom_w,
+                        zh = zoom_h,
+                        sw = slot_w,
+                        sh = slot_h,
+                    )
+                } else {
+                    format!(
+                        ",scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={sw}:{sh},setsar=1",
+                        sw = slot_w,
+                        sh = slot_h,
+                    )
+                }
+            }
+        };
+
         parts.push(format!(
-            "[0:v]trim=start={}:end={},setpts=PTS-STARTPTS[sv{}];",
-            s, e, i
+            "[0:v]trim=start={}:end={},setpts=PTS-STARTPTS{}{}[sv{}];",
+            s, e, crop_str, scale_chain, i
         ));
         let seg_dur = (e - s).max(0.05);
         let out_fade = (seg_dur - fade_sec).max(0.0);
@@ -582,28 +874,11 @@ pub fn build_short_filtergraph(
     let mut current_v = "[v_cat]".to_string();
     let mut current_a = "[a_cat]".to_string();
 
-    // Optional normalized Convener webcam region crop (e.g. isolating speaker from Google Meet slide view)
-    if let Some(raw_crop) = crop {
-        let c = raw_crop.clamped();
-        let is_full = c.x <= 0.005 && c.y <= 0.005 && c.w >= 0.99 && c.h >= 0.99;
-        if !is_full {
-            parts.push(format!(
-                ";{current_v}crop=iw*{:.5}:ih*{:.5}:iw*{:.5}:ih*{:.5}[v_cropped]",
-                c.w, c.h, c.x, c.y
-            ));
-            current_v = "[v_cropped]".to_string();
-        }
-    }
-
-    // Aspect ratio layout formatting
+    // Final layout compositing
     match layout {
         ShortLayout::BrandedCard => {
-            // Scale & fill the 924x560 video slot cleanly, then composite onto the 1080x1920 Branded Card PNG (input 1)
             parts.push(format!(
-                ";{current_v}scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},setsar=1[v_slot];\
-[1:v][v_slot]overlay={vx}:{vy}:shortest=1[v_framed]",
-                vw = VIDEO_SLOT_W,
-                vh = VIDEO_SLOT_H,
+                ";[1:v]{current_v}overlay={vx}:{vy}:shortest=1[v_framed]",
                 vx = VIDEO_SLOT_X,
                 vy = VIDEO_SLOT_Y,
             ));
@@ -618,22 +893,9 @@ pub fn build_short_filtergraph(
             ));
             current_v = "[v_framed]".to_string();
         }
-        ShortLayout::VerticalCrop => {
-            parts.push(format!(
-                ";{current_v}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[v_framed]"
-            ));
-            current_v = "[v_framed]".to_string();
-        }
-        ShortLayout::Square => {
-            parts.push(format!(
-                ";{current_v}scale=1080:1080:force_original_aspect_ratio=increase,crop=1080:1080[v_framed]"
-            ));
-            current_v = "[v_framed]".to_string();
-        }
-        ShortLayout::Landscape => {
-            parts.push(format!(
-                ";{current_v}scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2[v_framed]"
-            ));
+        ShortLayout::VerticalCrop | ShortLayout::Square | ShortLayout::Landscape => {
+            // Already normalized to exact target dimensions per segment before concat
+            parts.push(format!(";{current_v}copy[v_framed]"));
             current_v = "[v_framed]".to_string();
         }
     }
@@ -689,18 +951,21 @@ pub struct RenderedShort {
     pub output_path: String,
     pub subtitle_path: Option<String>,
     pub duration_sec: f64,
+    pub cuts_removed: usize,
 }
 
-/// Renders a single post-cut Short directly from the source video (skipping all approved cuts!)
-/// into `<shorts_dir>/epXX_short_YY_<slug>.mp4` with optional Branded Card, Convener Crop,
-/// burned-in ASS captions (static or active-word highlight), and loudnorm.
+/// Renders a single post-cut Short directly from the source video, inheriting EVERY approved
+/// main-video silence/filler/semantic cut (plus optional tight Short-form `>= 0.6s` silence trim),
+/// filtering cut-out words from both Static & Highlight captions, and applying optional subtle
+/// alternating `100% <-> 108%` punch-in zoom across internal jump-cuts.
 #[allow(clippy::too_many_arguments)]
 pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
     media_path: P,
     episode_id: usize,
     clip: &ShortClip,
-    keeps: &[(f64, f64)],
-    retimed_cues: &[NormalizedCue],
+    main_keeps: &[(f64, f64)],
+    approved_cuts: &[CutSegment],
+    raw_cues: &[NormalizedCue],
     source_words: Option<&[TimedWord]>,
     shorts_dir: O,
     config: &ShortRenderConfig,
@@ -711,10 +976,39 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
         return Err(anyhow!("Source media not found: {:?}", src));
     }
 
-    let subranges = extract_source_subranges_for_edited_window(keeps, clip.start_sec, clip.end_sec);
+    // 1. Resolve true source-video window (using drift-proof anchors when available)
+    let (src_start, src_end) = resolve_short_source_window(clip, main_keeps).ok_or_else(|| {
+        anyhow!(
+            "Short #{} ({:.1}s–{:.1}s) could not be mapped onto source media.",
+            clip.id,
+            clip.start_sec,
+            clip.end_sec
+        )
+    })?;
+
+    // 2. Optional fast audio-only silence pass (`>= 0.60s`) scoped strictly to this Short's window
+    let extra_silences = if config.tight_pacing {
+        let audio = AudioAnalyzer::new(ffmpeg_bin);
+        audio
+            .detect_acoustic_silences_in_window(src, src_start, src_end, 0.60, -32.0)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // 3. Inherit ALL approved main-video cuts + Short tight silences with non-cancelling padding
+    let (subranges, cuts_removed) = compute_short_subranges(
+        approved_cuts,
+        &extra_silences,
+        src_start,
+        src_end,
+        config.main_padding_sec,
+        config.tight_pacing,
+    );
     if subranges.is_empty() {
         return Err(anyhow!(
-            "Short #{} ({:.1}s–{:.1}s) produced no valid keep segments.",
+            "Short #{} ({:.1}s–{:.1}s) produced no valid keep segments after cuts.",
             clip.id,
             clip.start_sec,
             clip.end_sec
@@ -738,21 +1032,16 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
         None
     };
 
-    let clip_cues = extract_cues_for_edited_window(retimed_cues, clip.start_sec, clip.end_sec);
-    let clip_words = extract_words_for_edited_window(
-        source_words,
-        keeps,
-        &clip_cues,
-        clip.start_sec,
-        clip.end_sec,
-    );
+    // 4. Filter words strictly through surviving `subranges` so cut-out words NEVER leak into captions
+    let clip_words = extract_words_for_source_subranges(source_words, raw_cues, &subranges);
+    let clean_cues = group_words_to_cues(&clip_words, 14);
 
     let mut srt_out_path: Option<String> = None;
     let mut ass_file_path: Option<PathBuf> = None;
 
-    if !clip_cues.is_empty() {
+    if !clean_cues.is_empty() {
         let srt_path = out_dir.join(format!("{}.srt", base_name));
-        if fs::write(&srt_path, format_srt(&clip_cues)).is_ok() {
+        if fs::write(&srt_path, format_srt(&clean_cues)).is_ok() {
             srt_out_path = Some(srt_path.to_string_lossy().to_string());
         }
         if config.burn_captions {
@@ -764,7 +1053,7 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
                     .map(|c| c.accent_color.as_str())
                     .unwrap_or("#12601F");
                 format_branded_card_ass(
-                    &clip_cues,
+                    &clean_cues,
                     &clip_words,
                     config.subtitle_style,
                     accent,
@@ -772,7 +1061,7 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
                 )
             } else {
                 let (w, h) = config.layout.dimensions();
-                format_ass(&clip_cues, w, h)
+                format_ass(&clean_cues, w, h)
             };
             if fs::write(&ass_path, ass_content).is_ok() {
                 ass_file_path = Some(ass_path);
@@ -786,6 +1075,7 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
         config.crop,
         ass_file_path.as_deref(),
         config.loudnorm,
+        config.punch_in_zoom,
     );
 
     let mut cmd = Command::new(ffmpeg_bin);
@@ -842,12 +1132,14 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
         output_path: out_mp4.to_string_lossy().to_string(),
         subtitle_path: srt_out_path,
         duration_sec: (actual_dur * 1000.0).round() / 1000.0,
+        cuts_removed,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::CutCategory;
 
     #[test]
     fn test_extract_source_subranges_across_cut() {
@@ -887,7 +1179,100 @@ mod tests {
     }
 
     #[test]
-    fn test_build_short_filtergraph_branded_card_with_crop() {
+    fn test_short_inherits_all_main_cuts_and_strips_cut_words() {
+        // Main video has a 6s semantic cut and a short 0.44s filler cut inside [100..150]
+        let main_cuts = vec![
+            CutSegment {
+                id: 1,
+                start_sec: 112.0,
+                end_sec: 118.0,
+                duration_sec: 6.0,
+                category: CutCategory::Semantic,
+                reason: "Checking slide".into(),
+                transcript_snippet: "hold on let me open my slide".into(),
+                approved: true,
+            },
+            CutSegment {
+                id: 2,
+                start_sec: 130.0,
+                end_sec: 130.44,
+                duration_sec: 0.44,
+                category: CutCategory::Technical,
+                reason: "Filler".into(),
+                transcript_snippet: "um".into(),
+                approved: true,
+            },
+            CutSegment {
+                id: 3,
+                start_sec: 142.0,
+                end_sec: 145.0,
+                duration_sec: 3.0,
+                category: CutCategory::Semantic,
+                reason: "Unapproved cut must be kept".into(),
+                transcript_snippet: "keep this".into(),
+                approved: false,
+            },
+        ];
+        // Tight pacing detects an extra 0.9s silence at [138.0..138.9]
+        let extra = vec![CutSegment {
+            id: 99,
+            start_sec: 138.0,
+            end_sec: 138.9,
+            duration_sec: 0.9,
+            category: CutCategory::Technical,
+            reason: "Short silence".into(),
+            transcript_snippet: "[SILENCE]".into(),
+            approved: true,
+        }];
+
+        let (subranges, cuts_applied) =
+            compute_short_subranges(&main_cuts, &extra, 100.0, 150.0, 0.25, true);
+        // All 3 approved cuts (semantic + 0.44s filler + 0.9s tight silence) must be removed; unapproved #3 kept!
+        assert_eq!(cuts_applied, 3);
+        assert_eq!(subranges.len(), 4);
+
+        // Verify words inside the cut regions are completely dropped from captions
+        let words = vec![
+            TimedWord { word: "Focus".into(), start_sec: 110.0, end_sec: 110.5 },
+            TimedWord { word: "hold".into(), start_sec: 113.0, end_sec: 113.4 },
+            TimedWord { word: "slide".into(), start_sec: 115.0, end_sec: 115.5 },
+            TimedWord { word: "um".into(), start_sec: 130.1, end_sec: 130.35 },
+            TimedWord { word: "today.".into(), start_sec: 131.0, end_sec: 131.5 },
+        ];
+        let surviving = extract_words_for_source_subranges(Some(&words), &[], &subranges);
+        let texts: Vec<&str> = surviving.iter().map(|w| w.word.as_str()).collect();
+        assert_eq!(texts, vec!["Focus", "today."]);
+
+        let ass_static =
+            format_branded_card_ass(&[], &surviving, SubtitleStyle::Static, "#12601F", 50);
+        assert!(ass_static.contains("Focus today."));
+        assert!(!ass_static.contains("slide"));
+        assert!(!ass_static.contains("um"));
+    }
+
+    #[test]
+    fn test_source_anchored_short_ignores_main_timeline_shift() {
+        let clip = ShortClip {
+            id: 1,
+            title: "Anchored".into(),
+            hook: "".into(),
+            reason: "".into(),
+            score: 90,
+            start_sec: 10.0,
+            end_sec: 50.0,
+            duration_sec: 40.0,
+            source_start_sec: Some(120.0),
+            source_end_sec: Some(165.0),
+            selected: true,
+        };
+        // Even if main_keeps shifted drastically after cutting 60s of intro, source anchor wins!
+        let shifted_keeps = vec![(60.0, 200.0)];
+        let win = resolve_short_source_window(&clip, &shifted_keeps);
+        assert_eq!(win, Some((120.0, 165.0)));
+    }
+
+    #[test]
+    fn test_build_short_filtergraph_branded_card_with_crop_and_punch_in() {
         let sub = vec![(5.0, 15.0), (25.0, 45.0)];
         let crop = Some(CropRect {
             x: 0.72,
@@ -896,10 +1281,12 @@ mod tests {
             h: 0.35,
         });
         let (fg, v, a) =
-            build_short_filtergraph(&sub, ShortLayout::BrandedCard, crop, None, true);
-        assert!(fg.contains("crop=iw*0.26000:ih*0.35000:iw*0.72000:ih*0.15000[v_cropped]"));
-        assert!(fg.contains("scale=924:520:force_original_aspect_ratio=increase,crop=924:520"));
-        assert!(fg.contains("[1:v][v_slot]overlay=78:576:shortest=1[v_framed]"));
+            build_short_filtergraph(&sub, ShortLayout::BrandedCard, crop, None, true, true);
+        assert!(fg.contains("crop=iw*0.26000:ih*0.35000:iw*0.72000:ih*0.15000"));
+        // Even segment (i=0) uses exact 924:520; odd segment (i=1) uses 1.08x punch-in (998:562 -> crop=924:520)
+        assert!(fg.contains("scale=924:520:force_original_aspect_ratio=increase,crop=924:520,setsar=1[sv0]"));
+        assert!(fg.contains("scale=998:562:force_original_aspect_ratio=increase,crop=924:520,setsar=1[sv1]"));
+        assert!(fg.contains("[1:v][v_cat]overlay=78:576:shortest=1[v_framed]"));
         assert!(fg.contains("loudnorm=I=-14:TP=-1.5:LRA=11[a_norm]"));
         assert_eq!(v, "[v_framed]");
         assert_eq!(a, "[a_norm]");

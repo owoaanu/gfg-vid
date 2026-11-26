@@ -30,6 +30,8 @@
   let burnCaptions = true;
   let subtitleStyle = 'static'; // 'static' | 'highlight'
   let loudnorm = true;
+  let tightPacing = true;
+  let punchInZoom = true;
 
   // Branded Card Designer state
   let orgName = 'God-First Generation';
@@ -103,6 +105,7 @@
       if (cfg.short_logo_scale_pct) logoScalePct = Number(cfg.short_logo_scale_pct);
       if (cfg.short_caption_font_size) captionFontSize = Number(cfg.short_caption_font_size);
       if (cfg.loudnorm !== undefined) loudnorm = Boolean(cfg.loudnorm);
+      if (cfg.punch_in_zoom !== undefined) punchInZoom = Boolean(cfg.punch_in_zoom);
       if (cfg.org_logo_path) {
         logoPath = cfg.org_logo_path;
         await refreshLogoPreview(logoPath);
@@ -339,6 +342,10 @@
 
   async function handlePreview(clip) {
     try {
+      if (clip.source_start_sec !== null && clip.source_start_sec !== undefined) {
+        onPreviewShort(Number(clip.source_start_sec));
+        return;
+      }
       const srcTime = await mapEditedToSource(episodeId, clip.start_sec);
       onPreviewShort(srcTime);
     } catch (err) {
@@ -371,6 +378,8 @@
             burnCaptions,
             subtitleStyle,
             loudnorm,
+            tightPacing,
+            punchInZoom,
             crop,
             seriesHashtag,
             cardTitle: cardTitle || episodeTitle,
@@ -676,6 +685,16 @@
           <span>Burn-In Captions</span>
         </label>
 
+        <label class="check-pill" title="Inherits all approved main-video cuts + tight 0.08s padding and strips pauses >= 0.6s inside Shorts">
+          <input type="checkbox" bind:checked={tightPacing} disabled={isRendering} />
+          <span>⚡ Tight Pacing (≥0.6s)</span>
+        </label>
+
+        <label class="check-pill" title="Alternates subtle 100% ↔ 108% zoom across internal jump-cuts so silence/semantic cuts look seamless">
+          <input type="checkbox" bind:checked={punchInZoom} disabled={isRendering} />
+          <span>🔍 Punch-In Cuts (108%)</span>
+        </label>
+
         <label class="check-pill">
           <input type="checkbox" bind:checked={loudnorm} disabled={isRendering} />
           <span>-14 LUFS</span>
@@ -697,7 +716,7 @@
       <div class="success-head">✓ Exported {lastExportResult.rendered?.length || 0} Short clips to <strong>{lastExportResult.output_dir}</strong></div>
       <div class="exported-list">
         {#each lastExportResult.rendered || [] as item}
-          <div class="exported-row">🎬 {item.title} ({item.duration_sec.toFixed(1)}s) → {item.output_path}</div>
+          <div class="exported-row">🎬 {item.title} ({item.duration_sec.toFixed(1)}s{item.cuts_removed ? ` • ${item.cuts_removed} cuts cleaned` : ''}) → {item.output_path}</div>
         {/each}
       </div>
     </div>

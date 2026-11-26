@@ -122,6 +122,101 @@ impl AudioAnalyzer {
         Ok(silences)
     }
 
+    /// Fast audio-only FFmpeg `silencedetect` scoped to a specific `[window_start, window_end]` source window.
+    /// Returns silence segments in absolute source-media timestamps (seconds).
+    pub async fn detect_acoustic_silences_in_window<P: AsRef<Path>>(
+        &self,
+        media_path: P,
+        window_start: f64,
+        window_end: f64,
+        min_silence_sec: f64,
+        noise_threshold_db: f64,
+    ) -> Result<Vec<CutSegment>> {
+        let path = media_path.as_ref();
+        if !path.exists() {
+            return Err(anyhow!("Media file not found: {:?}", path));
+        }
+        let dur = (window_end - window_start).max(0.0);
+        if dur < min_silence_sec {
+            return Ok(Vec::new());
+        }
+
+        let af_filter = format!(
+            "silencedetect=noise={}dB:d={:.2}",
+            noise_threshold_db, min_silence_sec
+        );
+        let ss_arg = format!("{:.3}", window_start.max(0.0));
+        let t_arg = format!("{:.3}", dur);
+
+        let mut cmd = Command::new(&self.ffmpeg_bin);
+        apply_no_window(&mut cmd);
+        let output = cmd
+            .args([
+                "-nostats",
+                "-ss",
+                &ss_arg,
+                "-t",
+                &t_arg,
+                "-i",
+                path.to_str().unwrap_or_default(),
+                "-vn",
+                "-af",
+                &af_filter,
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await?;
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut silences = Vec::new();
+        let mut current_start: Option<f64> = None;
+        let mut cut_id = 1;
+
+        for line in stderr.lines() {
+            if let Some(caps) = SILENCE_START_RE.captures(line) {
+                if let Ok(s) = caps[1].parse::<f64>() {
+                    current_start = Some(s);
+                }
+            }
+            if let Some(caps) = SILENCE_END_RE.captures(line) {
+                if let Some(rel_start) = current_start {
+                    if let (Ok(rel_end), Ok(duration)) =
+                        (caps[1].parse::<f64>(), caps[2].parse::<f64>())
+                    {
+                        if duration >= min_silence_sec {
+                            let abs_start = (window_start + rel_start).clamp(window_start, window_end);
+                            let abs_end = (window_start + rel_end).clamp(abs_start, window_end);
+                            if abs_end - abs_start >= min_silence_sec {
+                                silences.push(CutSegment {
+                                    id: cut_id,
+                                    start_sec: (abs_start * 1000.0).round() / 1000.0,
+                                    end_sec: (abs_end * 1000.0).round() / 1000.0,
+                                    duration_sec: ((abs_end - abs_start) * 1000.0).round() / 1000.0,
+                                    category: CutCategory::Technical,
+                                    reason: format!("Short-mode tight silence ({:.2}s)", duration),
+                                    transcript_snippet: format!(
+                                        "[SHORT SILENCE {:.2}s at {}]",
+                                        duration,
+                                        seconds_to_timestamp(abs_start, false)
+                                    ),
+                                    approved: true,
+                                });
+                                cut_id += 1;
+                            }
+                        }
+                    }
+                    current_start = None;
+                }
+            }
+        }
+
+        Ok(silences)
+    }
+
     /// Scans normalized cues for vocal filler tics (um, uh, you know, etc.)
     pub fn detect_filler_words(&self, cues: &[NormalizedCue]) -> Vec<CutSegment> {
         let mut cuts = Vec::new();

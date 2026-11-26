@@ -178,6 +178,12 @@ pub struct ShortClip {
     pub start_sec: f64,
     pub end_sec: f64,
     pub duration_sec: f64,
+    /// Optional source-video anchor bounds so subsequent edits to main-video cuts
+    /// never shift this Short clip to the wrong moment of the episode.
+    #[serde(default)]
+    pub source_start_sec: Option<f64>,
+    #[serde(default)]
+    pub source_end_sec: Option<f64>,
     #[serde(default = "default_true")]
     pub selected: bool,
 }

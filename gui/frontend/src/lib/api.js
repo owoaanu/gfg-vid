@@ -234,6 +234,8 @@ export async function renderShorts(episodeId, options = {}) {
     burnCaptions: options.burnCaptions !== undefined ? Boolean(options.burnCaptions) : true,
     subtitleStyle: options.subtitleStyle || 'static',
     loudnorm: options.loudnorm !== undefined ? Boolean(options.loudnorm) : true,
+    tightPacing: options.tightPacing !== undefined ? Boolean(options.tightPacing) : true,
+    punchInZoom: options.punchInZoom !== undefined ? Boolean(options.punchInZoom) : true,
     crop: options.crop || null,
     seriesHashtag: options.seriesHashtag || null,
     cardTitle: options.cardTitle || null,

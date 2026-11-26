@@ -649,7 +649,7 @@ pub async fn generate_shorts(
         std::env::var("GEMINI_API_KEY").unwrap_or_default()
     };
 
-    let shorts = detect_shorts_with_gemini(
+    let mut shorts = detect_shorts_with_gemini(
         &gemini_key,
         Some(app_settings.gemini_model.as_str()),
         &retimed_cues,
@@ -658,6 +658,13 @@ pub async fn generate_shorts(
     )
     .await
     .map_err(|e| e.to_string())?;
+
+    // Anchor each detected Short to raw source-video timestamps so later edits to main-video cuts
+    // never shift the Short to the wrong part of the episode.
+    for s in &mut shorts {
+        s.source_start_sec = map_edited_time_to_source(s.start_sec, &keeps);
+        s.source_end_sec = map_edited_time_to_source(s.end_sec, &keeps);
+    }
 
     state.shorts = shorts.clone();
     store.save_state(&mut state).map_err(|e| e.to_string())?;
@@ -672,9 +679,25 @@ pub fn save_shorts(episode_id: usize, mut shorts: Vec<ShortClip>) -> Result<Vec<
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Episode {} not found", episode_id))?;
 
+    let keeps = calculate_keep_ranges(
+        &state.cuts,
+        state.total_duration_sec,
+        state.padding_sec,
+        0.15,
+    );
+
     for (idx, s) in shorts.iter_mut().enumerate() {
         s.id = idx + 1;
         s.duration_sec = ((s.end_sec - s.start_sec).max(0.0) * 1000.0).round() / 1000.0;
+        // Re-anchor if missing or if the user manually edited the clip's edited-timeline bounds
+        let prev = state.shorts.iter().find(|p| p.id == s.id);
+        let bounds_changed = prev
+            .map(|p| (p.start_sec - s.start_sec).abs() > 0.05 || (p.end_sec - s.end_sec).abs() > 0.05)
+            .unwrap_or(true);
+        if s.source_start_sec.is_none() || s.source_end_sec.is_none() || bounds_changed {
+            s.source_start_sec = map_edited_time_to_source(s.start_sec, &keeps);
+            s.source_end_sec = map_edited_time_to_source(s.end_sec, &keeps);
+        }
     }
 
     state.shorts = shorts.clone();
@@ -768,6 +791,8 @@ pub async fn render_shorts(
     burn_captions: Option<bool>,
     subtitle_style: Option<String>,
     loudnorm: Option<bool>,
+    tight_pacing: Option<bool>,
+    punch_in_zoom: Option<bool>,
     crop: Option<CropRect>,
     series_hashtag: Option<String>,
     card_title: Option<String>,
@@ -813,10 +838,8 @@ pub async fn render_shorts(
         state.padding_sec,
         0.15,
     );
-    let retimed_cues = if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
-        parse_vtt_file(&state.vtt_file)
-            .map(|c| retime_cues_to_timeline(&c, &keeps))
-            .unwrap_or_default()
+    let raw_cues = if !state.vtt_file.is_empty() && Path::new(&state.vtt_file).exists() {
+        parse_vtt_file(&state.vtt_file).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -834,6 +857,8 @@ pub async fn render_shorts(
     );
     let use_captions = burn_captions.unwrap_or(true);
     let use_loudnorm = loudnorm.unwrap_or(app_settings.loudnorm);
+    let use_tight_pacing = tight_pacing.unwrap_or(true);
+    let use_punch_in = punch_in_zoom.unwrap_or(app_settings.punch_in_zoom);
     let effective_crop = crop.or(state.short_crop);
 
     let hashtag = series_hashtag
@@ -879,6 +904,9 @@ pub async fn render_shorts(
         subtitle_style: sub_style,
         caption_font_size: chosen_caption_fs,
         loudnorm: use_loudnorm,
+        tight_pacing: use_tight_pacing,
+        punch_in_zoom: use_punch_in,
+        main_padding_sec: state.padding_sec,
         crop: effective_crop,
         branded_card: Some(BrandedCardConfig {
             org_name: chosen_org,
@@ -915,7 +943,8 @@ pub async fn render_shorts(
             episode_id,
             clip,
             &keeps,
-            &retimed_cues,
+            &state.cuts,
+            &raw_cues,
             source_words.as_deref(),
             &shorts_dir,
             &render_cfg,
