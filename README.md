@@ -38,9 +38,12 @@ Open **⚙️ Settings** inside the desktop app (stored locally in `config/setti
 
 ## Workspace Architecture
 
+> See [docs/SYSTEM_WORKFLOW.md](docs/SYSTEM_WORKFLOW.md) for the complete **End-to-End System Workflow** and **4-Lane Swimlane Activity** Mermaid diagrams.
+
 ```text
 gfg_vid_pipeline/
 ├── Cargo.toml                  # Rust workspace root
+├── docs/SYSTEM_WORKFLOW.md     # End-to-end workflow & activity diagrams (Mermaid)
 ├── crates/
 │   ├── gfg-core/               # Core engine: media probing, waveform, Groq STT, Gemini AI,
 │   │                           # timeline math, NLE builders, resvg assets, FFmpeg renderer, Shorts
