@@ -9,6 +9,7 @@
     extractPreviewFrame,
     mapEditedToSource,
     readImageDataUrl,
+    listSystemFonts,
     getAppSettings,
     pickFile,
     listenTauriEvent,
@@ -40,13 +41,22 @@
     speaker_lt_start_sec: 4.0,
     speaker_lt_duration_sec: 7.0,
     custom_speaker_lt_png: null,
+    speaker_name_style: { font_family: 'DejaVu Sans', font_size: 38, font_style: 'bold' },
+    speaker_role_style: { font_family: 'DejaVu Sans', font_size: 19, font_style: 'bold' },
+    callout_text_style: { font_family: 'DejaVu Sans', font_size: 35, font_style: 'bold' },
     callouts: [],
     youtube_title: '',
     youtube_description: '',
     youtube_tags: [],
   };
 
-  let cfg = { ...DEFAULT_FINISHING };
+  let cfg = {
+    ...DEFAULT_FINISHING,
+    speaker_name_style: { ...DEFAULT_FINISHING.speaker_name_style },
+    speaker_role_style: { ...DEFAULT_FINISHING.speaker_role_style },
+    callout_text_style: { ...DEFAULT_FINISHING.callout_text_style },
+  };
+  let availableFonts = ['DejaVu Sans', 'Liberation Sans', 'Segoe UI', 'Arial', 'Georgia'];
   let globalDefaults = {
     default_intro_video_path: '',
     default_outro_image_path: '',
@@ -102,6 +112,18 @@
     cfg = {
       ...DEFAULT_FINISHING,
       ...(savedFinishing || {}),
+      speaker_name_style: {
+        ...DEFAULT_FINISHING.speaker_name_style,
+        ...(savedFinishing?.speaker_name_style || {}),
+      },
+      speaker_role_style: {
+        ...DEFAULT_FINISHING.speaker_role_style,
+        ...(savedFinishing?.speaker_role_style || {}),
+      },
+      callout_text_style: {
+        ...DEFAULT_FINISHING.callout_text_style,
+        ...(savedFinishing?.callout_text_style || {}),
+      },
       callouts: Array.isArray(savedFinishing?.callouts)
         ? savedFinishing.callouts.map((c) => ({ ...c }))
         : [],
@@ -143,6 +165,12 @@
     } catch (e) {
       console.warn('Could not load global finishing defaults:', e);
     }
+    try {
+      const fonts = await listSystemFonts();
+      if (Array.isArray(fonts) && fonts.length > 0) availableFonts = fonts;
+    } catch (e) {
+      console.warn('Could not list system fonts:', e);
+    }
     hydrateFromProps();
     await grabEpisodeFrame(null);
   });
@@ -161,14 +189,33 @@
   $: effectiveMusic = cfg.bg_music_path || globalDefaults.default_bg_music_path || '';
   $: effectiveSpeakerLtPng = cfg.custom_speaker_lt_png || globalDefaults.default_speaker_lt_png_path || '';
 
-  // Exact font-size rules mirroring `crates/gfg-core/src/assets.rs`
+  function parseSvgStyle(styleStr) {
+    const s = (styleStr || 'bold').toLowerCase();
+    if (s === 'normal' || s === 'regular') return { weight: '400', style: 'normal' };
+    if (s === 'italic') return { weight: '400', style: 'italic' };
+    if (s === 'bold_italic') return { weight: '700', style: 'italic' };
+    return { weight: '700', style: 'normal' };
+  }
+
+  function svgFontStack(fam) {
+    const f = (fam || 'DejaVu Sans').trim();
+    return `${f}, DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif`;
+  }
+
+  // Exact live typography mirroring `crates/gfg-core/src/assets.rs`
   $: displaySpeakerName = (cfg.speaker_name || 'Joseph Mayaki').trim();
   $: displaySpeakerRole = (cfg.speaker_role || 'CONVENER').trim().toUpperCase();
-  $: speakerNameFs = displaySpeakerName.length > 26 ? 26 : displaySpeakerName.length > 20 ? 32 : 38;
-  $: speakerRoleFs = displaySpeakerRole.length > 18 ? 15 : 19;
+  $: speakerNameFs = Number(cfg.speaker_name_style?.font_size) || 38;
+  $: speakerNameFf = svgFontStack(cfg.speaker_name_style?.font_family);
+  $: speakerNameMeta = parseSvgStyle(cfg.speaker_name_style?.font_style);
+  $: speakerRoleFs = Number(cfg.speaker_role_style?.font_size) || 19;
+  $: speakerRoleFf = svgFontStack(cfg.speaker_role_style?.font_family);
+  $: speakerRoleMeta = parseSvgStyle(cfg.speaker_role_style?.font_style);
 
   $: displayCalloutText = (activePreviewCalloutText || 'godfirstgeneration.org/community').trim();
-  $: calloutFs = displayCalloutText.length > 46 ? 22 : displayCalloutText.length > 36 ? 28 : 35;
+  $: calloutFs = Number(cfg.callout_text_style?.font_size) || 35;
+  $: calloutFf = svgFontStack(cfg.callout_text_style?.font_family);
+  $: calloutMeta = parseSvgStyle(cfg.callout_text_style?.font_style);
 
   function baseName(p) {
     if (!p) return '';
@@ -220,6 +267,21 @@
         bg_music_volume_db: Number(cfg.bg_music_volume_db ?? -16.0),
         speaker_lt_start_sec: Math.max(0, Number(cfg.speaker_lt_start_sec) || 0),
         speaker_lt_duration_sec: Math.max(2, Number(cfg.speaker_lt_duration_sec) || 7),
+        speaker_name_style: {
+          font_family: cfg.speaker_name_style?.font_family || 'DejaVu Sans',
+          font_size: Math.max(18, Math.min(56, Number(cfg.speaker_name_style?.font_size) || 38)),
+          font_style: cfg.speaker_name_style?.font_style || 'bold',
+        },
+        speaker_role_style: {
+          font_family: cfg.speaker_role_style?.font_family || 'DejaVu Sans',
+          font_size: Math.max(11, Math.min(28, Number(cfg.speaker_role_style?.font_size) || 19)),
+          font_style: cfg.speaker_role_style?.font_style || 'bold',
+        },
+        callout_text_style: {
+          font_family: cfg.callout_text_style?.font_family || 'DejaVu Sans',
+          font_size: Math.max(16, Math.min(52, Number(cfg.callout_text_style?.font_size) || 35)),
+          font_style: cfg.callout_text_style?.font_style || 'bold',
+        },
         youtube_tags: tagsInput
           .split(',')
           .map((t) => t.trim())
@@ -530,18 +592,20 @@
                 <text
                   x="176"
                   y="68"
-                  font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+                  font-family={speakerNameFf}
                   font-size={speakerNameFs}
-                  font-weight="700"
+                  font-weight={speakerNameMeta.weight}
+                  font-style={speakerNameMeta.style}
                   fill="#0A0A0A"
                   letter-spacing="0.5"
                 >{displaySpeakerName}</text>
                 <text
                   x="176"
                   y="130"
-                  font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+                  font-family={speakerRoleFf}
                   font-size={speakerRoleFs}
-                  font-weight="600"
+                  font-weight={speakerRoleMeta.weight}
+                  font-style={speakerRoleMeta.style}
                   fill="#FFFFFF"
                   letter-spacing="4.0"
                 >{displaySpeakerRole}</text>
@@ -561,9 +625,10 @@
                   x="453"
                   y="49"
                   text-anchor="middle"
-                  font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+                  font-family={calloutFf}
                   font-size={calloutFs}
-                  font-weight="700"
+                  font-weight={calloutMeta.weight}
+                  font-style={calloutMeta.style}
                   fill="#0A0A0A"
                   letter-spacing="0.4"
                 >{displayCalloutText}</text>
@@ -705,18 +770,20 @@
             <text
               x="176"
               y="68"
-              font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+              font-family={speakerNameFf}
               font-size={speakerNameFs}
-              font-weight="700"
+              font-weight={speakerNameMeta.weight}
+              font-style={speakerNameMeta.style}
               fill="#0A0A0A"
               letter-spacing="0.5"
             >{displaySpeakerName}</text>
             <text
               x="176"
               y="130"
-              font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+              font-family={speakerRoleFf}
               font-size={speakerRoleFs}
-              font-weight="600"
+              font-weight={speakerRoleMeta.weight}
+              font-style={speakerRoleMeta.style}
               fill="#FFFFFF"
               letter-spacing="4.0"
             >{displaySpeakerRole}</text>
@@ -755,6 +822,73 @@
         </label>
       </div>
 
+      <!-- Adjustable Typography: Name & Role -->
+      <div class="typo-box">
+        <div class="typo-row">
+          <span class="typo-label">Name Font</span>
+          <select
+            class="typo-font"
+            bind:value={cfg.speaker_name_style.font_family}
+            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+          >
+            {#each availableFonts as f}<option value={f}>{f}</option>{/each}
+          </select>
+          <select
+            class="typo-style"
+            bind:value={cfg.speaker_name_style.font_style}
+            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+          >
+            <option value="normal">Regular</option>
+            <option value="bold">Bold</option>
+            <option value="italic">Italic</option>
+            <option value="bold_italic">Bold Italic</option>
+          </select>
+          <input
+            type="number"
+            min="18"
+            max="56"
+            step="1"
+            class="typo-size"
+            bind:value={cfg.speaker_name_style.font_size}
+            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+            title="Speaker Name font size (px)"
+          />
+          <span class="typo-unit">px</span>
+        </div>
+
+        <div class="typo-row">
+          <span class="typo-label">Role Font</span>
+          <select
+            class="typo-font"
+            bind:value={cfg.speaker_role_style.font_family}
+            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+          >
+            {#each availableFonts as f}<option value={f}>{f}</option>{/each}
+          </select>
+          <select
+            class="typo-style"
+            bind:value={cfg.speaker_role_style.font_style}
+            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+          >
+            <option value="normal">Regular</option>
+            <option value="bold">Bold</option>
+            <option value="italic">Italic</option>
+            <option value="bold_italic">Bold Italic</option>
+          </select>
+          <input
+            type="number"
+            min="11"
+            max="28"
+            step="1"
+            class="typo-size"
+            bind:value={cfg.speaker_role_style.font_size}
+            on:change={() => { previewMode = 'speaker_lt'; persist(); }}
+            title="Role font size (px)"
+          />
+          <span class="typo-unit">px</span>
+        </div>
+      </div>
+
       <div class="custom-png-row">
         <button type="button" class="btn-mini" on:click={() => pickAsset('speaker_lt')}>🖼️ Custom PNG Override</button>
         {#if cfg.custom_speaker_lt_png}
@@ -791,14 +925,50 @@
               x="453"
               y="49"
               text-anchor="middle"
-              font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif"
+              font-family={calloutFf}
               font-size={calloutFs}
-              font-weight="700"
+              font-weight={calloutMeta.weight}
+              font-style={calloutMeta.style}
               fill="#0A0A0A"
               letter-spacing="0.4"
             >{displayCalloutText}</text>
           </svg>
         {/if}
+      </div>
+
+      <!-- Adjustable Typography: Callout Banner -->
+      <div class="typo-box">
+        <div class="typo-row">
+          <span class="typo-label">Banner Font</span>
+          <select
+            class="typo-font"
+            bind:value={cfg.callout_text_style.font_family}
+            on:change={() => { previewMode = 'callout'; persist(); }}
+          >
+            {#each availableFonts as f}<option value={f}>{f}</option>{/each}
+          </select>
+          <select
+            class="typo-style"
+            bind:value={cfg.callout_text_style.font_style}
+            on:change={() => { previewMode = 'callout'; persist(); }}
+          >
+            <option value="normal">Regular</option>
+            <option value="bold">Bold</option>
+            <option value="italic">Italic</option>
+            <option value="bold_italic">Bold Italic</option>
+          </select>
+          <input
+            type="number"
+            min="16"
+            max="52"
+            step="1"
+            class="typo-size"
+            bind:value={cfg.callout_text_style.font_size}
+            on:change={() => { previewMode = 'callout'; persist(); }}
+            title="Callout Banner font size (px)"
+          />
+          <span class="typo-unit">px</span>
+        </div>
       </div>
 
       <!-- Quick Add Callout Row -->
@@ -1412,6 +1582,54 @@
     max-height: 68px;
     max-width: 100%;
     object-fit: contain;
+  }
+
+  .typo-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    padding: 0.55rem 0.65rem;
+    border-radius: var(--radius-sm);
+    background: rgba(10, 14, 23, 0.5);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .typo-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+
+  .typo-label {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    min-width: 68px;
+  }
+
+  .typo-font {
+    flex: 1;
+    min-width: 120px;
+    padding: 0.28rem 0.45rem;
+    font-size: 0.74rem;
+  }
+
+  .typo-style {
+    width: 102px;
+    padding: 0.28rem 0.4rem;
+    font-size: 0.74rem;
+  }
+
+  .typo-size {
+    width: 54px;
+    padding: 0.28rem 0.4rem;
+    font-size: 0.74rem;
+  }
+
+  .typo-unit {
+    font-size: 0.7rem;
+    color: var(--text-muted);
   }
 
   .form-2col {

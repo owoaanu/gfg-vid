@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 use usvg::{fontdb, Options, Tree};
 
 use crate::media::read_image_file_as_data_url;
+use crate::models::TextStyleConfig;
+use std::collections::BTreeSet;
 
 // Embedded official blank GFG transparent PNG templates (compiled right into the binary!)
 const BLANK_SPEAKER_LT_PNG: &[u8] = include_bytes!("../assets/gfg_speaker_lower_third_blank.png");
@@ -34,6 +36,52 @@ static FONT_DB: LazyLock<fontdb::Database> = LazyLock::new(|| {
     db
 });
 
+/// Returns deduplicated system font family names actually installed on this machine,
+/// placing clean, broadcast-friendly defaults first so any selected font renders identically
+/// in `resvg`, FFmpeg/libass, and the live UI preview.
+pub fn list_available_font_families() -> Vec<String> {
+    let mut all = BTreeSet::new();
+    for face in FONT_DB.faces() {
+        for (family, _) in &face.families {
+            let trimmed = family.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('.') {
+                all.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    let preferred = [
+        "DejaVu Sans",
+        "Montserrat",
+        "Poppins",
+        "Inter",
+        "Roboto",
+        "Open Sans",
+        "Lato",
+        "Segoe UI",
+        "Ubuntu",
+        "Liberation Sans",
+        "Noto Sans",
+        "Arial",
+        "Calibri",
+        "Georgia",
+        "DejaVu Serif",
+        "Liberation Serif",
+    ];
+
+    let mut out = Vec::with_capacity(all.len());
+    for p in preferred {
+        if all.remove(p) {
+            out.push(p.to_string());
+        }
+    }
+    out.extend(all);
+    if out.is_empty() {
+        out.push("DejaVu Sans".to_string());
+    }
+    out
+}
+
 // Canonical 9:16 Branded Short Card geometry (1080 x 1920), matched to GFG sample proportions
 pub const CARD_WIDTH: u32 = 1080;
 pub const CARD_HEIGHT: u32 = 1920;
@@ -54,6 +102,14 @@ fn default_logo_scale_pct() -> u32 {
     100
 }
 
+fn default_tag_style() -> TextStyleConfig {
+    TextStyleConfig::new("DejaVu Sans", 64, "bold_italic")
+}
+
+fn default_title_style() -> TextStyleConfig {
+    TextStyleConfig::new("DejaVu Sans", 50, "bold_italic")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrandedCardConfig {
     pub org_name: String,
@@ -66,6 +122,10 @@ pub struct BrandedCardConfig {
     pub accent_color: String,
     #[serde(default = "default_logo_scale_pct")]
     pub logo_scale_pct: u32,
+    #[serde(default = "default_tag_style")]
+    pub tag_style: TextStyleConfig,
+    #[serde(default = "default_title_style")]
+    pub title_style: TextStyleConfig,
 }
 
 impl Default for BrandedCardConfig {
@@ -80,6 +140,8 @@ impl Default for BrandedCardConfig {
             episode_title: "EPISODE TITLE".to_string(),
             accent_color: "#12601F".to_string(),
             logo_scale_pct: default_logo_scale_pct(),
+            tag_style: default_tag_style(),
+            title_style: default_title_style(),
         }
     }
 }
@@ -311,32 +373,49 @@ pub fn build_branded_short_card_svg(config: &BrandedCardConfig) -> String {
         default_org_wordmark(&config.org_name, logo_scale)
     };
 
-    // Episode tag (`#MRG1010 - EPISODE 4`) — matched to sample (y=437..484, bold italic mint-white #D4EFD4)
+    // Episode tag (`#MRG1010 - EPISODE 4`) — matched to sample (y=437..484, mint-white #D4EFD4)
     let tag_upper = config.tag_text.trim().to_uppercase();
-    let tag_font_size = if tag_upper.chars().count() > 26 { 54 } else { 64 };
+    let tag_base_fs = config.tag_style.font_size.clamp(28, 92);
+    let tag_font_size = if tag_upper.chars().count() > 26 {
+        (tag_base_fs as f64 * 0.85).round() as u32
+    } else {
+        tag_base_fs
+    };
+    let tag_ff = html_escape(&config.tag_style.svg_font_family());
+    let (tag_fw, tag_fs_style) = config.tag_style.svg_weight_and_style();
 
     // Bottom Episode Title (auto-wrapped to 1 or 2 crisp lines, positioned ~87px below card bottom y=1479)
     let title_lines = wrap_title_lines(&config.episode_title, 30);
+    let title_base_fs = config.title_style.font_size.clamp(24, 76);
     let title_font_size = if title_lines.len() == 1 {
         if title_lines[0].chars().count() > 26 {
-            46
+            (title_base_fs as f64 * 0.90).round() as u32
         } else {
-            50
+            title_base_fs
         }
     } else {
-        42
+        (title_base_fs as f64 * 0.84).round() as u32
     };
+    let title_ff = html_escape(&config.title_style.svg_font_family());
+    let (title_fw, title_fs_style) = config.title_style.svg_weight_and_style();
+
     let title_svg = if title_lines.len() == 1 {
         format!(
-            r##"<text x="540" y="1600" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#D4EFD4" letter-spacing="1.8">{t}</text>"##,
+            r##"<text x="540" y="1600" text-anchor="middle" font-family="{ff}" font-size="{fs}" font-weight="{fw}" font-style="{fst}" fill="#D4EFD4" letter-spacing="1.8">{t}</text>"##,
+            ff = title_ff,
             fs = title_font_size,
+            fw = title_fw,
+            fst = title_fs_style,
             t = html_escape(&title_lines[0])
         )
     } else {
         format!(
-            r##"<text x="540" y="1586" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#D4EFD4" letter-spacing="1.6">{t1}</text>
-  <text x="540" y="1640" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" font-style="italic" fill="#D4EFD4" letter-spacing="1.6">{t2}</text>"##,
+            r##"<text x="540" y="1586" text-anchor="middle" font-family="{ff}" font-size="{fs}" font-weight="{fw}" font-style="{fst}" fill="#D4EFD4" letter-spacing="1.6">{t1}</text>
+  <text x="540" y="1640" text-anchor="middle" font-family="{ff}" font-size="{fs}" font-weight="{fw}" font-style="{fst}" fill="#D4EFD4" letter-spacing="1.6">{t2}</text>"##,
+            ff = title_ff,
             fs = title_font_size,
+            fw = title_fw,
+            fst = title_fs_style,
             t1 = html_escape(&title_lines[0]),
             t2 = html_escape(&title_lines[1]),
         )
@@ -351,7 +430,7 @@ pub fn build_branded_short_card_svg(config: &BrandedCardConfig) -> String {
   {logo_layer}
 
   <!-- 3. Top Episode Number Tag -->
-  <text x="540" y="482" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{tag_fs}" font-weight="700" font-style="italic" fill="#D4EFD4" letter-spacing="2.2">{tag}</text>
+  <text x="540" y="482" text-anchor="middle" font-family="{tag_ff}" font-size="{tag_fs}" font-weight="{tag_fw}" font-style="{tag_fst}" fill="#D4EFD4" letter-spacing="2.2">{tag}</text>
 
   <!-- 4. Seamless Center White Card (Thin Video Border + Generous Subtitle Box) -->
   <rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="2" fill="#F4F4F0"/>
@@ -366,7 +445,10 @@ pub fn build_branded_short_card_svg(config: &BrandedCardConfig) -> String {
         h = CARD_HEIGHT,
         bg_layer = bg_layer,
         logo_layer = logo_layer,
+        tag_ff = tag_ff,
         tag_fs = tag_font_size,
+        tag_fw = tag_fw,
+        tag_fst = tag_fs_style,
         tag = html_escape(&tag_upper),
         cx = CARD_OUTER_X,
         cy = CARD_OUTER_Y,
@@ -456,11 +538,12 @@ pub enum OverlayPlacement {
 }
 
 /// Builds a transparent 1920x1080 SVG using the official blank GFG Speaker Lower-Third PNG
-/// (`768x144`) scaled cleanly into the broadcast lower-left safe zone with dynamic Speaker Name & Role.
+/// (`768x144`) scaled cleanly into the broadcast lower-left safe zone with adjustable typography.
 pub fn build_gfg_speaker_lower_third_svg(
     speaker_name: &str,
     speaker_role: &str,
-    _logo_path: Option<&str>,
+    name_style: Option<&TextStyleConfig>,
+    role_style: Option<&TextStyleConfig>,
 ) -> String {
     let name = if speaker_name.trim().is_empty() {
         "Joseph Mayaki"
@@ -473,29 +556,35 @@ pub fn build_gfg_speaker_lower_third_svg(
         speaker_role.trim().to_uppercase()
     };
 
-    let name_len = name.chars().count();
-    let name_fs: u32 = if name_len > 26 {
-        26
-    } else if name_len > 20 {
-        32
-    } else {
-        38
-    };
-    let role_fs: u32 = if role.chars().count() > 18 { 15 } else { 19 };
+    let def_name = TextStyleConfig::new("DejaVu Sans", 38, "bold");
+    let def_role = TextStyleConfig::new("DejaVu Sans", 19, "bold");
+    let ns = name_style.unwrap_or(&def_name);
+    let rs = role_style.unwrap_or(&def_role);
+
+    let name_fs = ns.font_size.clamp(18, 56);
+    let role_fs = rs.font_size.clamp(11, 28);
+    let (n_fw, n_fst) = ns.svg_weight_and_style();
+    let (r_fw, r_fst) = rs.svg_weight_and_style();
 
     // Official blank PNG is 768x144 -> scaled 1.25x = 960x180 placed at (84, 842)
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
   <g transform="translate(84, 842) scale(1.25)">
     <image href="{bg_uri}" x="0" y="0" width="768" height="144"/>
-    <text x="176" y="68" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{name_fs}" font-weight="700" fill="#0A0A0A" letter-spacing="0.5">{name}</text>
-    <text x="176" y="130" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{role_fs}" font-weight="600" fill="#FFFFFF" letter-spacing="4.0">{role}</text>
+    <text x="176" y="68" font-family="{n_ff}" font-size="{name_fs}" font-weight="{n_fw}" font-style="{n_fst}" fill="#0A0A0A" letter-spacing="0.5">{name}</text>
+    <text x="176" y="130" font-family="{r_ff}" font-size="{role_fs}" font-weight="{r_fw}" font-style="{r_fst}" fill="#FFFFFF" letter-spacing="4.0">{role}</text>
   </g>
 </svg>
 "##,
         bg_uri = BLANK_SPEAKER_LT_DATA_URI.as_str(),
+        n_ff = html_escape(&ns.svg_font_family()),
         name_fs = name_fs,
+        n_fw = n_fw,
+        n_fst = n_fst,
+        r_ff = html_escape(&rs.svg_font_family()),
         role_fs = role_fs,
+        r_fw = r_fw,
+        r_fst = r_fst,
         name = html_escape(name),
         role = html_escape(&role),
     )
@@ -505,41 +594,44 @@ pub fn build_gfg_speaker_lower_third_svg(
 pub fn render_gfg_speaker_lower_third_png<P: AsRef<Path>>(
     speaker_name: &str,
     speaker_role: &str,
-    logo_path: Option<&str>,
+    name_style: Option<&TextStyleConfig>,
+    role_style: Option<&TextStyleConfig>,
     output_png_path: P,
 ) -> Result<PathBuf> {
-    let svg = build_gfg_speaker_lower_third_svg(speaker_name, speaker_role, logo_path);
+    let svg = build_gfg_speaker_lower_third_svg(speaker_name, speaker_role, name_style, role_style);
     render_svg_to_png(&svg, 1920, 1080, output_png_path)
 }
 
 /// Builds a transparent 1920x1080 SVG using the official blank GFG Centered Callout Banner PNG
-/// (`906x120`) scaled cleanly into the bottom-center safe zone with centered dynamic text/URL.
-pub fn build_gfg_callout_banner_svg(callout_text: &str) -> String {
+/// (`906x120`) scaled cleanly into the bottom-center safe zone with adjustable typography.
+pub fn build_gfg_callout_banner_svg(
+    callout_text: &str,
+    text_style: Option<&TextStyleConfig>,
+) -> String {
     let text = if callout_text.trim().is_empty() {
         "godfirstgeneration.org/community"
     } else {
         callout_text.trim()
     };
-    let len = text.chars().count();
-    let fs: u32 = if len > 46 {
-        22
-    } else if len > 36 {
-        28
-    } else {
-        35
-    };
+    let def_co = TextStyleConfig::new("DejaVu Sans", 35, "bold");
+    let cs = text_style.unwrap_or(&def_co);
+    let fs = cs.font_size.clamp(16, 52);
+    let (fw, fst) = cs.svg_weight_and_style();
 
     // Official blank PNG is 906x120 -> scaled 1.25x = 1132.5x150, centered at x=393.75, y=866
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
   <g transform="translate(393.75, 866) scale(1.25)">
     <image href="{bg_uri}" x="0" y="0" width="906" height="120"/>
-    <text x="453" y="49" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif" font-size="{fs}" font-weight="700" fill="#0A0A0A" letter-spacing="0.4">{text}</text>
+    <text x="453" y="49" text-anchor="middle" font-family="{ff}" font-size="{fs}" font-weight="{fw}" font-style="{fst}" fill="#0A0A0A" letter-spacing="0.4">{text}</text>
   </g>
 </svg>
 "##,
         bg_uri = BLANK_CALLOUT_BANNER_DATA_URI.as_str(),
+        ff = html_escape(&cs.svg_font_family()),
         fs = fs,
+        fw = fw,
+        fst = fst,
         text = html_escape(text),
     )
 }
@@ -547,9 +639,10 @@ pub fn build_gfg_callout_banner_svg(callout_text: &str) -> String {
 /// Renders the centered GFG Callout Banner PNG (1920x1080 transparent) using the official blank template.
 pub fn render_gfg_callout_banner_png<P: AsRef<Path>>(
     callout_text: &str,
+    text_style: Option<&TextStyleConfig>,
     output_png_path: P,
 ) -> Result<PathBuf> {
-    let svg = build_gfg_callout_banner_svg(callout_text);
+    let svg = build_gfg_callout_banner_svg(callout_text, text_style);
     render_svg_to_png(&svg, 1920, 1080, output_png_path)
 }
 
@@ -635,15 +728,28 @@ mod tests {
         let lt_png = tmp.path().join("speaker_lt.png");
         let callout_png = tmp.path().join("callout.png");
 
-        let rendered_lt =
-            render_gfg_speaker_lower_third_png("Joseph Mayaki", "CONVENER", None, &lt_png).unwrap();
+        let custom_name = TextStyleConfig::new("DejaVu Sans", 42, "bold_italic");
+        let custom_role = TextStyleConfig::new("DejaVu Sans", 20, "normal");
+        let rendered_lt = render_gfg_speaker_lower_third_png(
+            "Joseph Mayaki",
+            "CONVENER",
+            Some(&custom_name),
+            Some(&custom_role),
+            &lt_png,
+        )
+        .unwrap();
         assert!(rendered_lt.exists());
         assert!(fs::metadata(&rendered_lt).unwrap().len() > 5_000);
 
-        let rendered_co =
-            render_gfg_callout_banner_png("godfirstgeneration.org/community", &callout_png)
-                .unwrap();
+        let custom_co = TextStyleConfig::new("DejaVu Sans", 34, "italic");
+        let rendered_co = render_gfg_callout_banner_png(
+            "godfirstgeneration.org/community",
+            Some(&custom_co),
+            &callout_png,
+        )
+        .unwrap();
         assert!(rendered_co.exists());
         assert!(fs::metadata(&rendered_co).unwrap().len() > 5_000);
+        assert!(!list_available_font_families().is_empty());
     }
 }

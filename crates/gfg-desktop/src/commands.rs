@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
 use gfg_core::assets::{
-    render_custom_overlay_png, render_gfg_callout_banner_png, render_gfg_speaker_lower_third_png,
-    AssetGenerator, BrandedCardConfig, OverlayPlacement,
+    list_available_font_families, render_custom_overlay_png, render_gfg_callout_banner_png,
+    render_gfg_speaker_lower_third_png, AssetGenerator, BrandedCardConfig, OverlayPlacement,
 };
 use gfg_core::audio::AudioAnalyzer;
 use gfg_core::config::ConfigManager;
@@ -19,7 +19,7 @@ use gfg_core::media::{
 };
 use gfg_core::models::{
     CropRect, CutCategory, CutSegment, EpisodeFinishingConfig, EpisodeReviewState, InfoCallout,
-    ReviewMetrics, SeriesConfig, ShortClip, SpeakerIntro, YouTubeChapter,
+    ReviewMetrics, SeriesConfig, ShortClip, SpeakerIntro, TextStyleConfig, YouTubeChapter,
 };
 use gfg_core::packager::ProjectPackager;
 use gfg_core::render::{
@@ -789,6 +789,11 @@ pub fn read_image_data_url(path: String) -> Result<String, String> {
     read_image_file_as_data_url(path).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub fn list_system_fonts() -> Vec<String> {
+    list_available_font_families()
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn render_shorts(
@@ -809,6 +814,9 @@ pub async fn render_shorts(
     bg_color: Option<String>,
     logo_scale_pct: Option<u32>,
     caption_font_size: Option<u32>,
+    tag_style: Option<TextStyleConfig>,
+    title_style: Option<TextStyleConfig>,
+    caption_style: Option<TextStyleConfig>,
 ) -> Result<RenderShortsResponse, String> {
     let store = StateStore::default();
     let state = store
@@ -904,12 +912,19 @@ pub async fn render_shorts(
     let chosen_caption_fs = caption_font_size
         .unwrap_or(app_settings.short_caption_font_size)
         .clamp(32, 72);
+    let chosen_caption_style = caption_style.unwrap_or_else(|| {
+        TextStyleConfig::new("DejaVu Sans", chosen_caption_fs, "bold")
+    });
+    let chosen_tag_style = tag_style
+        .unwrap_or_else(|| TextStyleConfig::new("DejaVu Sans", 64, "bold_italic"));
+    let chosen_title_style = title_style
+        .unwrap_or_else(|| TextStyleConfig::new("DejaVu Sans", 50, "bold_italic"));
 
     let render_cfg = ShortRenderConfig {
         layout: layout_enum,
         burn_captions: use_captions,
         subtitle_style: sub_style,
-        caption_font_size: chosen_caption_fs,
+        caption_style: chosen_caption_style,
         loudnorm: use_loudnorm,
         tight_pacing: use_tight_pacing,
         punch_in_zoom: use_punch_in,
@@ -925,6 +940,8 @@ pub async fn render_shorts(
             episode_title: title_for_card,
             accent_color: chosen_bg_color,
             logo_scale_pct: chosen_logo_scale,
+            tag_style: chosen_tag_style,
+            title_style: chosen_title_style,
         }),
     };
 
@@ -1278,15 +1295,14 @@ pub async fn render_master_episode(
             } else {
                 "CONVENER".to_string()
             };
-            let logo_opt = if !app_settings.org_logo_path.trim().is_empty()
-                && Path::new(app_settings.org_logo_path.trim()).exists()
-            {
-                Some(app_settings.org_logo_path.trim())
-            } else {
-                None
-            };
-            render_gfg_speaker_lower_third_png(&speaker_name, &speaker_role, logo_opt, &lt_out)
-                .is_ok()
+            render_gfg_speaker_lower_third_png(
+                &speaker_name,
+                &speaker_role,
+                Some(&finishing.speaker_name_style),
+                Some(&finishing.speaker_role_style),
+                &lt_out,
+            )
+            .is_ok()
         };
 
         if rendered_ok {
@@ -1305,10 +1321,20 @@ pub async fn render_master_episode(
                 render_custom_overlay_png(cp.trim(), OverlayPlacement::CenteredCallout, &co_out)
                     .is_ok()
             } else {
-                render_gfg_callout_banner_png(&callout.text, &co_out).is_ok()
+                render_gfg_callout_banner_png(
+                    &callout.text,
+                    Some(&finishing.callout_text_style),
+                    &co_out,
+                )
+                .is_ok()
             }
         } else {
-            render_gfg_callout_banner_png(&callout.text, &co_out).is_ok()
+            render_gfg_callout_banner_png(
+                &callout.text,
+                Some(&finishing.callout_text_style),
+                &co_out,
+            )
+            .is_ok()
         };
 
         if rendered_ok {
@@ -1557,7 +1583,14 @@ pub async fn render_master_preview(
             } else {
                 "CONVENER".to_string()
             };
-            render_gfg_speaker_lower_third_png(&speaker_name, &speaker_role, None, &lt_out).is_ok()
+            render_gfg_speaker_lower_third_png(
+                &speaker_name,
+                &speaker_role,
+                Some(&finishing.speaker_name_style),
+                Some(&finishing.speaker_role_style),
+                &lt_out,
+            )
+            .is_ok()
         };
         if ok {
             // Show speaker lower-third cleanly inside the 12s sample (clamped so it's always visible!)
@@ -1581,10 +1614,20 @@ pub async fn render_master_preview(
                 render_custom_overlay_png(cp.trim(), OverlayPlacement::CenteredCallout, &co_out)
                     .is_ok()
             } else {
-                render_gfg_callout_banner_png(&first_co.text, &co_out).is_ok()
+                render_gfg_callout_banner_png(
+                    &first_co.text,
+                    Some(&finishing.callout_text_style),
+                    &co_out,
+                )
+                .is_ok()
             }
         } else {
-            render_gfg_callout_banner_png(&first_co.text, &co_out).is_ok()
+            render_gfg_callout_banner_png(
+                &first_co.text,
+                Some(&finishing.callout_text_style),
+                &co_out,
+            )
+            .is_ok()
         };
         if ok {
             overlays.push(MasterOverlaySpec {

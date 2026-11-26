@@ -212,6 +212,94 @@ fn default_lt_duration_sec() -> f64 {
     7.0
 }
 
+fn default_font_family() -> String {
+    "DejaVu Sans".to_string()
+}
+
+fn default_font_style_bold() -> String {
+    "bold".to_string()
+}
+
+fn default_speaker_name_style() -> TextStyleConfig {
+    TextStyleConfig {
+        font_family: default_font_family(),
+        font_size: 38,
+        font_style: "bold".to_string(),
+    }
+}
+
+fn default_speaker_role_style() -> TextStyleConfig {
+    TextStyleConfig {
+        font_family: default_font_family(),
+        font_size: 19,
+        font_style: "bold".to_string(),
+    }
+}
+
+fn default_callout_text_style() -> TextStyleConfig {
+    TextStyleConfig {
+        font_family: default_font_family(),
+        font_size: 35,
+        font_style: "bold".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TextStyleConfig {
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    pub font_size: u32,
+    /// One of: "normal" | "bold" | "italic" | "bold_italic"
+    #[serde(default = "default_font_style_bold")]
+    pub font_style: String,
+}
+
+impl TextStyleConfig {
+    pub fn new(font_family: &str, font_size: u32, font_style: &str) -> Self {
+        Self {
+            font_family: font_family.to_string(),
+            font_size,
+            font_style: font_style.to_string(),
+        }
+    }
+
+    pub fn svg_font_family(&self) -> String {
+        let fam = self.font_family.trim();
+        if fam.is_empty() {
+            "DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif".to_string()
+        } else {
+            format!("{fam}, DejaVu Sans, Liberation Sans, Segoe UI, Arial, sans-serif")
+        }
+    }
+
+    pub fn ass_font_family(&self) -> String {
+        let fam = self.font_family.trim();
+        if fam.is_empty() {
+            "DejaVu Sans".to_string()
+        } else {
+            fam.replace(',', " ")
+        }
+    }
+
+    pub fn svg_weight_and_style(&self) -> (&'static str, &'static str) {
+        match self.font_style.trim().to_lowercase().as_str() {
+            "normal" | "regular" => ("400", "normal"),
+            "italic" => ("400", "italic"),
+            "bold_italic" | "bold-italic" | "bold italic" => ("700", "italic"),
+            _ => ("700", "normal"),
+        }
+    }
+
+    pub fn ass_bold_italic(&self) -> (i32, i32) {
+        match self.font_style.trim().to_lowercase().as_str() {
+            "normal" | "regular" => (0, 0),
+            "italic" => (0, -1),
+            "bold_italic" | "bold-italic" | "bold italic" => (-1, -1),
+            _ => (-1, 0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InfoCallout {
     pub id: usize,
@@ -263,6 +351,13 @@ pub struct EpisodeFinishingConfig {
     pub speaker_lt_duration_sec: f64,
     #[serde(default)]
     pub custom_speaker_lt_png: Option<String>,
+    /// Adjustable typography for Speaker Lower-Third Name, Role, and Centered Callouts
+    #[serde(default = "default_speaker_name_style")]
+    pub speaker_name_style: TextStyleConfig,
+    #[serde(default = "default_speaker_role_style")]
+    pub speaker_role_style: TextStyleConfig,
+    #[serde(default = "default_callout_text_style")]
+    pub callout_text_style: TextStyleConfig,
     /// Centered info / link callout banners placed on the edited timeline
     #[serde(default)]
     pub callouts: Vec<InfoCallout>,
@@ -291,6 +386,9 @@ impl Default for EpisodeFinishingConfig {
             speaker_lt_start_sec: default_lt_start_sec(),
             speaker_lt_duration_sec: default_lt_duration_sec(),
             custom_speaker_lt_png: None,
+            speaker_name_style: default_speaker_name_style(),
+            speaker_role_style: default_speaker_role_style(),
+            callout_text_style: default_callout_text_style(),
             callouts: Vec::new(),
             youtube_title: String::new(),
             youtube_description: String::new(),

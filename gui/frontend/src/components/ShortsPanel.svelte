@@ -8,6 +8,7 @@
     extractPreviewFrame,
     saveShortCrop,
     readImageDataUrl,
+    listSystemFonts,
     getAppSettings,
     pickFile,
     listenTauriEvent,
@@ -44,7 +45,20 @@
   let bgColor = '#12601F';
   let logoScalePct = 100;
   let captionFontSize = 50;
+  let availableFonts = ['DejaVu Sans', 'Liberation Sans', 'Segoe UI', 'Arial', 'Georgia'];
+  let tagStyle = { font_family: 'DejaVu Sans', font_size: 64, font_style: 'bold_italic' };
+  let titleStyle = { font_family: 'DejaVu Sans', font_size: 50, font_style: 'bold_italic' };
+  let captionFontFamily = 'DejaVu Sans';
+  let captionFontStyle = 'bold';
   let showDesigner = true;
+
+  function cssWeightStyle(st) {
+    const s = (st || 'bold').toLowerCase();
+    if (s === 'normal' || s === 'regular') return 'font-weight: 400; font-style: normal;';
+    if (s === 'italic') return 'font-weight: 400; font-style: italic;';
+    if (s === 'bold_italic') return 'font-weight: 700; font-style: italic;';
+    return 'font-weight: 700; font-style: normal;';
+  }
 
   // Convener Frame Cropper state (normalized 0..1)
   let crop = { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
@@ -82,6 +96,12 @@
       crop = { ...savedCrop };
     }
     await loadBrandingDefaults();
+    try {
+      const fonts = await listSystemFonts();
+      if (Array.isArray(fonts) && fonts.length > 0) availableFonts = fonts;
+    } catch (e) {
+      console.warn('Failed to load system fonts:', e);
+    }
     await grabFrame(null);
   });
 
@@ -389,6 +409,21 @@
             bgColor,
             logoScalePct,
             captionFontSize,
+            tagStyle: {
+              font_family: tagStyle.font_family || 'DejaVu Sans',
+              font_size: Number(tagStyle.font_size) || 64,
+              font_style: tagStyle.font_style || 'bold_italic',
+            },
+            titleStyle: {
+              font_family: titleStyle.font_family || 'DejaVu Sans',
+              font_size: Number(titleStyle.font_size) || 50,
+              font_style: titleStyle.font_style || 'bold_italic',
+            },
+            captionStyle: {
+              font_family: captionFontFamily || 'DejaVu Sans',
+              font_size: Number(captionFontSize) || 50,
+              font_style: captionFontStyle || 'bold',
+            },
           });
           return {
             ...res,
@@ -556,12 +591,19 @@
             <div class="slider-label-row">
               <span>Caption Size</span>
               <span class="font-mono slider-val">{captionFontSize}px</span>
-              {#if logoScalePct !== 100 || captionFontSize !== 50}
+              {#if logoScalePct !== 100 || captionFontSize !== 50 || tagStyle.font_size !== 64 || titleStyle.font_size !== 50 || captionFontFamily !== 'DejaVu Sans' || captionFontStyle !== 'bold'}
                 <button
                   type="button"
                   class="btn-clear-sm"
-                  on:click={() => { logoScalePct = 100; captionFontSize = 50; }}
-                  title="Reset Logo Size and Caption Size to exact sample defaults"
+                  on:click={() => {
+                    logoScalePct = 100;
+                    captionFontSize = 50;
+                    captionFontFamily = 'DejaVu Sans';
+                    captionFontStyle = 'bold';
+                    tagStyle = { font_family: 'DejaVu Sans', font_size: 64, font_style: 'bold_italic' };
+                    titleStyle = { font_family: 'DejaVu Sans', font_size: 50, font_style: 'bold_italic' };
+                  }}
+                  title="Reset Logo Size & all Short Card typography to exact sample defaults"
                 >
                   Reset
                 </button>
@@ -569,6 +611,54 @@
             </div>
             <input type="range" min="36" max="64" step="1" bind:value={captionFontSize} class="scale-slider" />
           </label>
+        </div>
+
+        <!-- Adjustable Typography for Short Card (Tag, Title, White-Box Captions) -->
+        <div class="short-typo-box">
+          <div class="short-typo-row">
+            <span class="st-label">Tag Font</span>
+            <select class="st-font" bind:value={tagStyle.font_family}>
+              {#each availableFonts as f}<option value={f}>{f}</option>{/each}
+            </select>
+            <select class="st-style" bind:value={tagStyle.font_style}>
+              <option value="normal">Regular</option>
+              <option value="bold">Bold</option>
+              <option value="italic">Italic</option>
+              <option value="bold_italic">Bold Italic</option>
+            </select>
+            <input type="number" min="28" max="92" step="1" class="st-size" bind:value={tagStyle.font_size} title="Episode Tag font size (px)" />
+            <span class="st-unit">px</span>
+          </div>
+
+          <div class="short-typo-row">
+            <span class="st-label">Caption Font</span>
+            <select class="st-font" bind:value={captionFontFamily}>
+              {#each availableFonts as f}<option value={f}>{f}</option>{/each}
+            </select>
+            <select class="st-style" bind:value={captionFontStyle}>
+              <option value="normal">Regular</option>
+              <option value="bold">Bold</option>
+              <option value="italic">Italic</option>
+              <option value="bold_italic">Bold Italic</option>
+            </select>
+            <input type="number" min="32" max="72" step="1" class="st-size" bind:value={captionFontSize} title="Caption font size (px)" />
+            <span class="st-unit">px</span>
+          </div>
+
+          <div class="short-typo-row">
+            <span class="st-label">Title Font</span>
+            <select class="st-font" bind:value={titleStyle.font_family}>
+              {#each availableFonts as f}<option value={f}>{f}</option>{/each}
+            </select>
+            <select class="st-style" bind:value={titleStyle.font_style}>
+              <option value="normal">Regular</option>
+              <option value="bold">Bold</option>
+              <option value="italic">Italic</option>
+              <option value="bold_italic">Bold Italic</option>
+            </select>
+            <input type="number" min="24" max="76" step="1" class="st-size" bind:value={titleStyle.font_size} title="Bottom Episode Title font size (px)" />
+            <span class="st-unit">px</span>
+          </div>
         </div>
       </div>
 
@@ -611,7 +701,10 @@
           </div>
 
           <!-- Top Episode Tag -->
-          <div class="pv-ep-tag" style="font-size: {displayTag.length > 26 ? 13.5 : 16}px;">{displayTag}</div>
+          <div
+            class="pv-ep-tag"
+            style="font-family: '{tagStyle.font_family}', sans-serif; font-size: {((displayTag.length > 26 ? tagStyle.font_size * 0.85 : tagStyle.font_size) / 4).toFixed(1)}px; {cssWeightStyle(tagStyle.font_style)}"
+          >{displayTag}</div>
 
           <!-- Center Seamless White Card -->
           <div class="pv-white-card">
@@ -620,7 +713,10 @@
             </div>
             <div class="pv-subtitle-slot">
               {#if burnCaptions}
-                <p class="pv-sub-text" style="font-size: {(captionFontSize / 4).toFixed(1)}px;">
+                <p
+                  class="pv-sub-text"
+                  style="font-family: '{captionFontFamily}', sans-serif; font-size: {(captionFontSize / 4).toFixed(1)}px; {cssWeightStyle(captionFontStyle)}"
+                >
                   {#if subtitleStyle === 'highlight'}
                     {#each sampleWords as w, wi}
                       <span style={wi === 3 ? `color: ${bgColor};` : ''}>{w} </span>
@@ -636,7 +732,10 @@
           </div>
 
           <!-- Bottom Episode Title -->
-          <div class="pv-ep-title" style="font-size: {displayCardTitle.length > 26 ? 11.5 : 12.5}px;">{displayCardTitle}</div>
+          <div
+            class="pv-ep-title"
+            style="font-family: '{titleStyle.font_family}', sans-serif; font-size: {((displayCardTitle.length > 26 ? titleStyle.font_size * 0.9 : titleStyle.font_size) / 4).toFixed(1)}px; {cssWeightStyle(titleStyle.font_style)}"
+          >{displayCardTitle}</div>
         </div>
       </div>
     </div>
@@ -1078,6 +1177,54 @@
     accent-color: #22c55e;
     cursor: pointer;
     height: 18px;
+  }
+
+  .short-typo-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    padding: 0.55rem 0.7rem;
+    border-radius: var(--radius-sm);
+    background: rgba(10, 14, 23, 0.55);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .short-typo-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+
+  .st-label {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    min-width: 72px;
+  }
+
+  .st-font {
+    flex: 1;
+    min-width: 120px;
+    padding: 0.28rem 0.45rem;
+    font-size: 0.74rem;
+  }
+
+  .st-style {
+    width: 102px;
+    padding: 0.28rem 0.4rem;
+    font-size: 0.74rem;
+  }
+
+  .st-size {
+    width: 54px;
+    padding: 0.28rem 0.4rem;
+    font-size: 0.74rem;
+  }
+
+  .st-unit {
+    font-size: 0.7rem;
+    color: var(--text-muted);
   }
 
   .pv-logo-zone {

@@ -29,6 +29,7 @@ fn main() {
             commands::extract_preview_frame,
             commands::save_short_crop,
             commands::read_image_data_url,
+            commands::list_system_fonts,
             commands::render_shorts,
             commands::save_finishing_config,
             commands::detect_callouts,

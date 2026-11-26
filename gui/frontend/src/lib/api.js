@@ -226,6 +226,10 @@ export async function readImageDataUrl(path) {
   return invokeTauri('read_image_data_url', { path: String(path) });
 }
 
+export async function listSystemFonts() {
+  return invokeTauri('list_system_fonts');
+}
+
 export async function renderShorts(episodeId, options = {}) {
   await logToTerminal('INFO', `Batch rendering selected Shorts for episode #${episodeId} (layout: ${options.layout || 'branded_card'})`, 'SHORTS');
   return invokeTauri('render_shorts', {
@@ -245,6 +249,9 @@ export async function renderShorts(episodeId, options = {}) {
     bgColor: options.bgColor || null,
     logoScalePct: options.logoScalePct !== undefined ? Number(options.logoScalePct) : null,
     captionFontSize: options.captionFontSize !== undefined ? Number(options.captionFontSize) : null,
+    tagStyle: options.tagStyle || null,
+    titleStyle: options.titleStyle || null,
+    captionStyle: options.captionStyle || null,
   });
 }
 

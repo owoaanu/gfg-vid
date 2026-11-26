@@ -12,7 +12,7 @@ use crate::assets::{
 use crate::audio::AudioAnalyzer;
 use crate::gemini::{call_gemini_json, DEFAULT_GEMINI_MODEL};
 use crate::media::apply_no_window;
-use crate::models::{CropRect, CutSegment, ShortClip, TimedWord};
+use crate::models::{CropRect, CutSegment, ShortClip, TextStyleConfig, TimedWord};
 use crate::render::escape_ffmpeg_filter_path;
 use crate::timeline::{format_ass, format_srt, map_source_time_to_timeline};
 use crate::vtt::{generate_editorial_transcript_text, parse_timestamp_to_seconds, NormalizedCue};
@@ -70,7 +70,7 @@ pub struct ShortRenderConfig {
     pub layout: ShortLayout,
     pub burn_captions: bool,
     pub subtitle_style: SubtitleStyle,
-    pub caption_font_size: u32,
+    pub caption_style: TextStyleConfig,
     pub loudnorm: bool,
     /// When true, applies tighter Short-form cut padding (0.08s) and trims internal silences >= 0.60s
     /// on top of every approved main-video technical/semantic/custom cut.
@@ -89,7 +89,7 @@ impl Default for ShortRenderConfig {
             layout: ShortLayout::BrandedCard,
             burn_captions: true,
             subtitle_style: SubtitleStyle::Static,
-            caption_font_size: 50,
+            caption_style: TextStyleConfig::new("DejaVu Sans", 50, "bold"),
             loudnorm: true,
             tight_pacing: true,
             punch_in_zoom: true,
@@ -517,10 +517,12 @@ pub fn format_branded_card_ass(
     clip_words: &[TimedWord],
     style: SubtitleStyle,
     accent_hex: &str,
-    font_size: u32,
+    caption_style: &TextStyleConfig,
 ) -> String {
     let accent_ass = hex_to_ass_bgr(accent_hex);
-    let clamped_fs = font_size.clamp(32, 72);
+    let clamped_fs = caption_style.font_size.clamp(32, 72);
+    let font_name = caption_style.ass_font_family();
+    let (ass_bold, ass_italic) = caption_style.ass_bold_italic();
     // Scale character wrap width inversely with font size so text fills ~80% of the 968px card cleanly
     let max_line_chars = ((830.0 / (clamped_fs as f64 * 0.52)).round() as usize).clamp(22, 42);
 
@@ -533,12 +535,15 @@ WrapStyle: 2\n\
 ScaledBorderAndShadow: yes\n\n\
 [V4+ Styles]\n\
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-Style: CardSub,DejaVu Sans,{fs},&H00111111,&H00111111,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,95,95,0,1\n\n\
+Style: CardSub,{ff},{fs},&H00111111,&H00111111,&H00FFFFFF,&H00000000,{bold},{italic},0,0,100,100,0,0,1,0,0,5,95,95,0,1\n\n\
 [Events]\n\
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
         w = CARD_WIDTH,
         h = CARD_HEIGHT,
+        ff = font_name,
         fs = clamped_fs,
+        bold = ass_bold,
+        italic = ass_italic,
     );
 
     match style {
@@ -1057,7 +1062,7 @@ pub async fn render_short_clip<P: AsRef<Path>, O: AsRef<Path>>(
                     &clip_words,
                     config.subtitle_style,
                     accent,
-                    config.caption_font_size,
+                    &config.caption_style,
                 )
             } else {
                 let (w, h) = config.layout.dimensions();
@@ -1243,8 +1248,14 @@ mod tests {
         let texts: Vec<&str> = surviving.iter().map(|w| w.word.as_str()).collect();
         assert_eq!(texts, vec!["Focus", "today."]);
 
-        let ass_static =
-            format_branded_card_ass(&[], &surviving, SubtitleStyle::Static, "#12601F", 50);
+        let default_cap_style = TextStyleConfig::new("DejaVu Sans", 50, "bold");
+        let ass_static = format_branded_card_ass(
+            &[],
+            &surviving,
+            SubtitleStyle::Static,
+            "#12601F",
+            &default_cap_style,
+        );
         assert!(ass_static.contains("Focus today."));
         assert!(!ass_static.contains("slide"));
         assert!(!ass_static.contains("um"));
@@ -1302,14 +1313,26 @@ mod tests {
             speaker: "".into(),
             text: "So don't ignore the present for something futuristic.".into(),
         }];
-        let ass_static =
-            format_branded_card_ass(&cues, &[], SubtitleStyle::Static, "#12601F", 50);
+        let cap_style = TextStyleConfig::new("DejaVu Sans", 50, "bold_italic");
+        let ass_static = format_branded_card_ass(
+            &cues,
+            &[],
+            SubtitleStyle::Static,
+            "#12601F",
+            &cap_style,
+        );
         assert!(ass_static.contains("Style: CardSub,DejaVu Sans,50"));
+        assert!(ass_static.contains(",-1,-1,0,0,"));
         assert!(ass_static.contains("\\pos(540,1288)"));
         assert!(ass_static.contains("So don't ignore"));
 
-        let ass_hl =
-            format_branded_card_ass(&cues, &[], SubtitleStyle::Highlight, "#12601F", 50);
+        let ass_hl = format_branded_card_ass(
+            &cues,
+            &[],
+            SubtitleStyle::Highlight,
+            "#12601F",
+            &cap_style,
+        );
         assert!(ass_hl.contains("{\\c&H001F6012&}"));
         assert!(ass_hl.lines().filter(|l| l.starts_with("Dialogue:")).count() >= 8);
     }
