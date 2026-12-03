@@ -100,7 +100,7 @@ impl GroqTranscriber {
         Self {
             api_key,
             ffmpeg_bin: resolve_ffmpeg_bin(),
-            cache_dir: cache_dir.unwrap_or_else(|| PathBuf::from("cache/transcripts")),
+            cache_dir: cache_dir.unwrap_or_else(crate::paths::transcripts_cache_dir),
         }
     }
 

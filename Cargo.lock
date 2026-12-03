@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "gfg-cli"
-version = "0.1.0"
+version = "0.9.0-beta.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "gfg-core"
-version = "0.1.0"
+version = "0.9.0-beta.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "gfg-desktop"
-version = "0.1.0"
+version = "0.9.0-beta.1"
 dependencies = [
  "anyhow",
  "dotenvy",

@@ -1186,7 +1186,14 @@ pub fn build_short_filtergraph(
     if let Some(ass_path) = subtitle_ass_path {
         if ass_path.exists() {
             let escaped = escape_ffmpeg_filter_path(ass_path);
-            parts.push(format!(";{current_v}ass='{escaped}'[v_sub]"));
+            if let Some(fonts_dir) = crate::assets::ensure_bundled_fonts_dir() {
+                let escaped_fonts = escape_ffmpeg_filter_path(&fonts_dir);
+                parts.push(format!(
+                    ";{current_v}ass='{escaped}':fontsdir='{escaped_fonts}'[v_sub]"
+                ));
+            } else {
+                parts.push(format!(";{current_v}ass='{escaped}'[v_sub]"));
+            }
             current_v = "[v_sub]".to_string();
         }
     }

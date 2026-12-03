@@ -70,15 +70,18 @@ pub struct BundleResponse {
 fn resolve_media(given: &str) -> PathBuf {
     let p = PathBuf::from(given);
     if p.exists() {
-        p
-    } else {
-        let in_p = Path::new("input").join(p.file_name().unwrap_or_default());
-        if in_p.exists() {
-            in_p
-        } else {
-            p
-        }
+        return p;
     }
+    let fname = p.file_name().unwrap_or_default();
+    let in_p = gfg_core::paths::input_dir().join(fname);
+    if in_p.exists() {
+        return in_p;
+    }
+    let up_p = gfg_core::paths::uploads_dir().join(fname);
+    if up_p.exists() {
+        return up_p;
+    }
+    p
 }
 
 #[tauri::command]
@@ -237,7 +240,7 @@ pub fn update_settings(
 #[tauri::command]
 pub fn list_episodes() -> Result<Vec<EpisodeSummary>, String> {
     let store = StateStore::default();
-    let cache_dir = Path::new("cache/episodes");
+    let cache_dir = gfg_core::paths::episodes_cache_dir();
     if !cache_dir.exists() {
         return Ok(Vec::new());
     }
@@ -297,16 +300,15 @@ pub async fn finalize_project(
     let series_config = config_mgr.load_series_config().unwrap_or_default();
 
     let app_settings = get_app_settings().unwrap_or_default();
-    let out_dir = PathBuf::from(
-        if !app_settings.output_dir.trim().is_empty() && app_settings.output_dir != "output" {
-            app_settings.output_dir.clone()
-        } else {
-            ep_config
-                .as_ref()
-                .map(|c| c.output_dir.clone())
-                .unwrap_or_else(|| app_settings.output_dir.clone())
-        },
-    );
+    let out_dir_raw = if !app_settings.output_dir.trim().is_empty() && app_settings.output_dir != "output" {
+        app_settings.output_dir.clone()
+    } else {
+        ep_config
+            .as_ref()
+            .map(|c| c.output_dir.clone())
+            .unwrap_or_else(|| app_settings.output_dir.clone())
+    };
+    let out_dir = gfg_core::paths::resolve_output_dir(&out_dir_raw);
     let _ = fs::create_dir_all(&out_dir);
 
     let mut lower_thirds_data: Vec<(SpeakerIntro, String)> = Vec::new();
@@ -463,16 +465,15 @@ pub async fn render_mp4(
     let config_mgr = ConfigManager::default();
     let ep_config = config_mgr.get_episode_config(episode_id).map_err(|e| e.to_string())?;
     let app_settings = get_app_settings().unwrap_or_default();
-    let out_dir = PathBuf::from(
-        if !app_settings.output_dir.trim().is_empty() && app_settings.output_dir != "output" {
-            app_settings.output_dir.clone()
-        } else {
-            ep_config
-                .as_ref()
-                .map(|c| c.output_dir.clone())
-                .unwrap_or_else(|| app_settings.output_dir.clone())
-        },
-    );
+    let out_dir_raw = if !app_settings.output_dir.trim().is_empty() && app_settings.output_dir != "output" {
+        app_settings.output_dir.clone()
+    } else {
+        ep_config
+            .as_ref()
+            .map(|c| c.output_dir.clone())
+            .unwrap_or_else(|| app_settings.output_dir.clone())
+    };
+    let out_dir = gfg_core::paths::resolve_output_dir(&out_dir_raw);
     let _ = fs::create_dir_all(&out_dir);
 
     let v_path = resolve_media(&state.video_file);
@@ -965,11 +966,7 @@ pub async fn render_shorts(
     }
 
     let app_settings = get_app_settings().unwrap_or_default();
-    let out_root = PathBuf::from(if !app_settings.output_dir.trim().is_empty() {
-        app_settings.output_dir.clone()
-    } else {
-        "output".to_string()
-    });
+    let out_root = gfg_core::paths::resolve_output_dir(&app_settings.output_dir);
     let shorts_dir = out_root.join(format!("episode_{:02}_shorts", episode_id));
     fs::create_dir_all(&shorts_dir).map_err(|e| e.to_string())?;
 
@@ -1364,11 +1361,7 @@ pub async fn render_master_episode(
     let media_info = probe_media(&resolved_media).await.unwrap_or_default();
     let finishing = &state.finishing;
 
-    let out_root = PathBuf::from(if !app_settings.output_dir.trim().is_empty() {
-        app_settings.output_dir.clone()
-    } else {
-        "output".to_string()
-    });
+    let out_root = gfg_core::paths::resolve_output_dir(&app_settings.output_dir);
     let master_dir = out_root.join(format!("episode_{:02}_master", episode_id));
     let overlays_dir = master_dir.join("_overlays");
     fs::create_dir_all(&overlays_dir).map_err(|e| e.to_string())?;
@@ -1641,11 +1634,7 @@ pub async fn render_master_preview(
     let media_info = probe_media(&resolved_media).await.unwrap_or_default();
     let finishing = &state.finishing;
 
-    let out_root = PathBuf::from(if !app_settings.output_dir.trim().is_empty() {
-        app_settings.output_dir.clone()
-    } else {
-        "output".to_string()
-    });
+    let out_root = gfg_core::paths::resolve_output_dir(&app_settings.output_dir);
     let master_dir = out_root.join(format!("episode_{:02}_master", episode_id));
     let overlays_dir = master_dir.join("_overlays");
     fs::create_dir_all(&overlays_dir).map_err(|e| e.to_string())?;
@@ -1882,7 +1871,7 @@ pub struct IngestProgressPayload {
 
 #[tauri::command]
 pub fn save_uploaded_file(filename: String, data: Vec<u8>) -> Result<UploadResponse, String> {
-    let uploads_dir = Path::new("input").join("uploads");
+    let uploads_dir = gfg_core::paths::uploads_dir();
     fs::create_dir_all(&uploads_dir).map_err(|e| e.to_string())?;
 
     let safe_filename = Path::new(&filename)
@@ -1910,7 +1899,7 @@ pub fn list_input_files() -> Result<FilesResponse, String> {
     let mut videos = Vec::new();
     let mut transcripts = Vec::new();
 
-    let dirs = [Path::new("input"), Path::new("input/uploads")];
+    let dirs = [gfg_core::paths::input_dir(), gfg_core::paths::uploads_dir()];
     for d in &dirs {
         if let Ok(entries) = fs::read_dir(d) {
             for entry in entries.filter_map(|e| e.ok()) {
@@ -1963,10 +1952,10 @@ pub async fn ingest_episode(
         let p = PathBuf::from(&payload.video_file);
         if p.exists() {
             p
-        } else if Path::new("input").join(&payload.video_file).exists() {
-            Path::new("input").join(&payload.video_file)
-        } else if Path::new("input/uploads").join(&payload.video_file).exists() {
-            Path::new("input/uploads").join(&payload.video_file)
+        } else if gfg_core::paths::input_dir().join(&payload.video_file).exists() {
+            gfg_core::paths::input_dir().join(&payload.video_file)
+        } else if gfg_core::paths::uploads_dir().join(&payload.video_file).exists() {
+            gfg_core::paths::uploads_dir().join(&payload.video_file)
         } else {
             return Err(format!("Video file not found: {}", payload.video_file));
         }
@@ -1985,10 +1974,10 @@ pub async fn ingest_episode(
         let p = PathBuf::from(vtt_str);
         if p.exists() {
             p
-        } else if Path::new("input").join(vtt_str).exists() {
-            Path::new("input").join(vtt_str)
-        } else if Path::new("input/uploads").join(vtt_str).exists() {
-            Path::new("input/uploads").join(vtt_str)
+        } else if gfg_core::paths::input_dir().join(vtt_str).exists() {
+            gfg_core::paths::input_dir().join(vtt_str)
+        } else if gfg_core::paths::uploads_dir().join(vtt_str).exists() {
+            gfg_core::paths::uploads_dir().join(vtt_str)
         } else {
             return Err(format!("VTT file not found: {}", vtt_str));
         }
@@ -2435,7 +2424,9 @@ impl Default for AppSettings {
             project_name: "God-First Generation".to_string(),
             default_speaker_name: "Joseph Mayaki".to_string(),
             default_speaker_title: "CONVENER".to_string(),
-            output_dir: "output".to_string(),
+            output_dir: gfg_core::paths::default_output_dir()
+                .to_string_lossy()
+                .to_string(),
             default_padding_sec: 0.25,
             min_silence_sec: 1.5,
             punch_in_zoom: false,
@@ -2465,7 +2456,7 @@ impl Default for AppSettings {
 }
 
 pub fn settings_file_path() -> PathBuf {
-    PathBuf::from("config/settings.json")
+    gfg_core::paths::config_dir().join("settings.json")
 }
 
 #[tauri::command]

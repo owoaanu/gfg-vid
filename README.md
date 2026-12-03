@@ -78,5 +78,21 @@ cargo run --package gfg-desktop
 cargo test --workspace
 ```
 
-### Build Windows / Linux Installers
-Push a version tag (e.g., `git tag v0.2.0 && git push --tags`) or trigger **Actions → Release Desktop Installers** manually in GitHub. The Windows job automatically bundles static `ffmpeg.exe` and `ffprobe.exe` into the `.msi` and `.exe` installers so teammates can install and run immediately with zero setup.
+### Build & Publish Windows / Linux Installers (`v0.9.0-beta.1`)
+
+The GitHub Actions workflow in `.github/workflows/release.yml` automatically bundles static `ffmpeg` + `ffprobe` for **both Windows (`.exe` NSIS) and Linux (`.deb` + `.AppImage`)**, runs all workspace tests, generates `SHA256SUMS.txt`, and creates a **Draft GitHub Release** with all installers attached:
+
+```bash
+# 1. Push your branch to your private GitHub repository
+git push -u origin feat/rust-port   # or merge to main and push main
+
+# 2. Tag and push to trigger Windows + Linux release builds
+git tag v0.9.0-beta.1
+git push origin v0.9.0-beta.1
+```
+
+Once the workflow finishes (~6–10 minutes), open **GitHub → Releases**, review the draft release for `v0.9.0-beta.1`, and click **Publish release**.
+
+- **Windows note (unsigned beta):** Per-user NSIS installer (`*-setup.exe`, no admin UAC required). If Windows SmartScreen appears on unsigned beta builds, click **More info → Run anyway**.
+- **Linux note:** Install the `.deb` via `sudo apt install ./GFG*.deb`, or run the self-contained `.AppImage` directly (`chmod +x *.AppImage && ./GFG*.AppImage`).
+- **Installed data & exports:** Installed builds store settings/cache in OS app-data (`%APPDATA%\GFG Video Pipeline Studio` on Windows, `~/.local/share/gfg-video-pipeline` on Linux) and export videos to `~/Videos/GFG Studio Output` by default. See [CHANGELOG.md](CHANGELOG.md) for release notes.

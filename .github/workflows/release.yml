@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows Installer (.msi / .exe)
+    name: Build Windows Installer (.exe)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -29,6 +29,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "crates/gfg-desktop/resources/bin" | Out-Null
+          Remove-Item -Force -ErrorAction SilentlyContinue "crates/gfg-desktop/resources/bin/.gitkeep"
           $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
           Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\ffmpeg.zip"
           Expand-Archive -Path "$env:TEMP\ffmpeg.zip" -DestinationPath "$env:TEMP\ffmpeg_extract" -Force
@@ -46,24 +47,23 @@ jobs:
       - name: Run Rust Workspace Tests
         run: cargo test --workspace
 
-      - name: Build Tauri v2 Windows Bundle
+      - name: Build Tauri v2 Windows NSIS Installer
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: crates/gfg-desktop
-          args: --bundles msi,nsis
+          args: --bundles nsis
 
-      - name: Upload Windows Installer Artifacts
+      - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4
         with:
           name: gfg-studio-windows
           path: |
-            target/release/bundle/msi/*.msi
             target/release/bundle/nsis/*.exe
 
   build-linux:
-    name: Build Linux Installer (.deb / .AppImage)
+    name: Build Linux Installers (.deb / .AppImage)
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -77,6 +77,7 @@ jobs:
             libappindicator3-dev \
             librsvg2-dev \
             patchelf \
+            xz-utils \
             ffmpeg
 
       - name: Setup Node.js
@@ -87,6 +88,19 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Download & bundle static FFmpeg + FFprobe for Linux
+        run: |
+          mkdir -p crates/gfg-desktop/resources/bin
+          rm -f crates/gfg-desktop/resources/bin/.gitkeep
+          curl -fSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" -o /tmp/ffmpeg-linux64.tar.xz
+          mkdir -p /tmp/ffmpeg_extract
+          tar -xf /tmp/ffmpeg-linux64.tar.xz -C /tmp/ffmpeg_extract
+          BIN_DIR=$(find /tmp/ffmpeg_extract -maxdepth 2 -type d -name bin | head -n 1)
+          cp "$BIN_DIR/ffmpeg" crates/gfg-desktop/resources/bin/ffmpeg
+          cp "$BIN_DIR/ffprobe" crates/gfg-desktop/resources/bin/ffprobe
+          chmod +x crates/gfg-desktop/resources/bin/ffmpeg crates/gfg-desktop/resources/bin/ffprobe
+          ls -lh crates/gfg-desktop/resources/bin
+
       - name: Build Svelte 5 Frontend
         working-directory: gui/frontend
         run: |
@@ -96,7 +110,7 @@ jobs:
       - name: Run Rust Workspace Tests
         run: cargo test --workspace
 
-      - name: Build Tauri v2 Linux Bundle
+      - name: Build Tauri v2 Linux Bundles
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -111,3 +125,46 @@ jobs:
           path: |
             target/release/bundle/deb/*.deb
             target/release/bundle/appimage/*.AppImage
+
+  publish-release:
+    name: Publish Draft GitHub Release
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *"-"* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "$TAG" release-assets/* \
+            --draft \
+            $PRERELEASE_FLAG \
+            --title "GFG Video Pipeline Studio $TAG" \
+            --notes "## GFG Video Pipeline Studio $TAG
+
+          ### Downloads
+          - **Windows (x64):** \`*-setup.exe\` (per-user installer, includes static FFmpeg & FFprobe — if Windows SmartScreen warns on unsigned beta builds, click **More info → Run anyway**)
+          - **Linux (Debian / Ubuntu):** \`*.deb\` (\`sudo apt install ./GFG*.deb\`)
+          - **Linux (Universal):** \`*.AppImage\` (\`chmod +x *.AppImage && ./GFG*.AppImage\`, self-contained with FFmpeg & FFprobe)
+
+          ### First-Time Setup
+          1. Launch **GFG Video Pipeline Studio** and open **⚙️ Studio Settings**.
+          2. Add your free **Groq API Key** (for Whisper transcription) and **Gemini API Key** (for editorial cuts, callouts, YouTube SEO & Shorts).
+          3. Choose your preferred default Output Folder and GFG Intro / Outro / Music assets."

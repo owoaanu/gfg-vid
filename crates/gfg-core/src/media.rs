@@ -5,8 +5,17 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+static BUNDLED_RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Registers the Tauri app's bundled resource directory on startup so bundled
+/// `ffmpeg` / `ffprobe` executables are found on Windows, Linux `.deb`, and `.AppImage`.
+pub fn set_bundled_resource_dir(dir: PathBuf) {
+    let _ = BUNDLED_RESOURCE_DIR.set(dir);
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MediaInfo {
@@ -75,7 +84,7 @@ pub fn apply_no_window(cmd: &mut Command) {
 }
 
 /// Resolves an external binary (`ffmpeg` or `ffprobe`), preferring a bundled executable
-/// located beside the application binary (`./`, `./bin/`, `./resources/bin/`) before falling
+/// inside Tauri's resource directory or beside the application binary before falling
 /// back to system PATH.
 pub fn resolve_binary(name: &str) -> String {
     let exe_name = if cfg!(target_os = "windows") && !name.ends_with(".exe") {
@@ -84,6 +93,21 @@ pub fn resolve_binary(name: &str) -> String {
         name.to_string()
     };
 
+    // 1. Tauri runtime resource_dir (works across Windows NSIS/MSI, Linux .deb, and .AppImage)
+    if let Some(res_dir) = BUNDLED_RESOURCE_DIR.get() {
+        let res_candidates = [
+            res_dir.join("resources").join("bin").join(&exe_name),
+            res_dir.join("bin").join(&exe_name),
+            res_dir.join(&exe_name),
+        ];
+        for cand in res_candidates {
+            if cand.is_file() {
+                return cand.to_string_lossy().to_string();
+            }
+        }
+    }
+
+    // 2. Locations relative to the running binary (Windows install dir, Linux /usr/bin + /usr/lib, AppImage)
     if let Ok(curr_exe) = std::env::current_exe() {
         if let Some(dir) = curr_exe.parent() {
             let candidates = [
@@ -91,6 +115,18 @@ pub fn resolve_binary(name: &str) -> String {
                 dir.join("bin").join(&exe_name),
                 dir.join("resources").join("bin").join(&exe_name),
                 dir.join("..").join("resources").join("bin").join(&exe_name),
+                dir.join("..")
+                    .join("lib")
+                    .join("GFG Video Pipeline Studio")
+                    .join("resources")
+                    .join("bin")
+                    .join(&exe_name),
+                dir.join("..")
+                    .join("lib")
+                    .join("gfg-video-pipeline")
+                    .join("resources")
+                    .join("bin")
+                    .join(&exe_name),
             ];
             for cand in candidates {
                 if cand.is_file() {
@@ -100,7 +136,7 @@ pub fn resolve_binary(name: &str) -> String {
         }
     }
 
-    // Also check local dev workspace resources/bin/
+    // 3. Local dev workspace resources/bin/
     let dev_cand = PathBuf::from("crates/gfg-desktop/resources/bin").join(&exe_name);
     if dev_cand.is_file() {
         return dev_cand.to_string_lossy().to_string();
@@ -290,7 +326,7 @@ pub async fn extract_waveform_peaks_with_bin<P: AsRef<Path>>(
     }
 
     let safe_bps = bins_per_sec.clamp(1.0, 100.0);
-    let default_cache = PathBuf::from("cache/waveforms");
+    let default_cache = crate::paths::waveforms_cache_dir();
     let cache_root = cache_dir.unwrap_or(&default_cache);
     let cache_file = waveform_cache_path(path, safe_bps, cache_root);
 

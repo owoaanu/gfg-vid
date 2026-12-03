@@ -208,7 +208,7 @@ impl Default for GeminiAnalyzer {
         Self {
             api_key,
             model_name,
-            cache_dir: PathBuf::from("cache/episodes"),
+            cache_dir: crate::paths::episodes_cache_dir(),
         }
     }
 }
@@ -226,7 +226,7 @@ impl GeminiAnalyzer {
             .filter(|m| !m.trim().is_empty())
             .or_else(|| std::env::var("GEMINI_MODEL").ok().filter(|m| !m.trim().is_empty()))
             .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
-        let dir = cache_dir.unwrap_or_else(|| PathBuf::from("cache/episodes"));
+        let dir = cache_dir.unwrap_or_else(crate::paths::episodes_cache_dir);
         Self {
             api_key: key,
             model_name: model,

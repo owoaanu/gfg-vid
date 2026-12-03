@@ -14,7 +14,7 @@ pub struct StateStore {
 impl Default for StateStore {
     fn default() -> Self {
         Self {
-            base_dir: PathBuf::from("cache/episodes"),
+            base_dir: crate::paths::episodes_cache_dir(),
         }
     }
 }

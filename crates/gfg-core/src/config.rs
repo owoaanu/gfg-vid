@@ -12,7 +12,7 @@ pub struct ConfigManager {
 impl Default for ConfigManager {
     fn default() -> Self {
         Self {
-            config_path: PathBuf::from("config/episodes.json"),
+            config_path: crate::paths::config_dir().join("episodes.json"),
         }
     }
 }

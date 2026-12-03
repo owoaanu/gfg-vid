@@ -5,6 +5,7 @@ pub mod gemini;
 pub mod media;
 pub mod models;
 pub mod packager;
+pub mod paths;
 pub mod render;
 pub mod shorts;
 pub mod state;

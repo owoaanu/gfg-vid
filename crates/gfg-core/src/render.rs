@@ -264,7 +264,12 @@ pub fn build_master_finishing_filtergraph(
                 .map(|e| e.eq_ignore_ascii_case("ass"))
                 .unwrap_or(false);
             let sub_filter = if is_ass {
-                format!("ass='{escaped}'")
+                if let Some(fonts_dir) = crate::assets::ensure_bundled_fonts_dir() {
+                    let escaped_fonts = escape_ffmpeg_filter_path(&fonts_dir);
+                    format!("ass='{escaped}':fontsdir='{escaped_fonts}'")
+                } else {
+                    format!("ass='{escaped}'")
+                }
             } else {
                 format!("subtitles='{escaped}'")
             };
@@ -428,7 +433,12 @@ pub fn build_rough_cut_filtergraph(
                 .map(|e| e.eq_ignore_ascii_case("ass"))
                 .unwrap_or(false);
             let sub_filter = if is_ass {
-                format!("ass='{}'", escaped)
+                if let Some(fonts_dir) = crate::assets::ensure_bundled_fonts_dir() {
+                    let escaped_fonts = escape_ffmpeg_filter_path(&fonts_dir);
+                    format!("ass='{}':fontsdir='{}'", escaped, escaped_fonts)
+                } else {
+                    format!("ass='{}'", escaped)
+                }
             } else {
                 format!("subtitles='{}'", escaped)
             };

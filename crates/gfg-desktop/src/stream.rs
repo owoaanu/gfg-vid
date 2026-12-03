@@ -219,20 +219,18 @@ async fn handle_connection(mut stream: TcpStream, _addr: SocketAddr) -> Result<(
 fn resolve_file_path(given: &str) -> PathBuf {
     let p = PathBuf::from(given);
     if p.exists() {
-        p
-    } else {
-        let in_p = Path::new("input").join(p.file_name().unwrap_or_default());
-        if in_p.exists() {
-            in_p
-        } else {
-            let upload_p = Path::new("input/uploads").join(p.file_name().unwrap_or_default());
-            if upload_p.exists() {
-                upload_p
-            } else {
-                p
-            }
-        }
+        return p;
     }
+    let fname = p.file_name().unwrap_or_default();
+    let in_p = gfg_core::paths::input_dir().join(fname);
+    if in_p.exists() {
+        return in_p;
+    }
+    let upload_p = gfg_core::paths::uploads_dir().join(fname);
+    if upload_p.exists() {
+        return upload_p;
+    }
+    p
 }
 
 fn guess_content_type(p: &Path) -> &'static str {

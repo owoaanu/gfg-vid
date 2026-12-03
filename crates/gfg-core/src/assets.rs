@@ -15,6 +15,13 @@ use std::collections::BTreeSet;
 const BLANK_SPEAKER_LT_PNG: &[u8] = include_bytes!("../assets/gfg_speaker_lower_third_blank.png");
 const BLANK_CALLOUT_BANNER_PNG: &[u8] = include_bytes!("../assets/gfg_callout_banner_blank.png");
 
+// Embedded DejaVu Sans family (Bitstream Vera / permissive license) so Windows & minimal Linux
+// builds always render identical broadcast typography in both `resvg` and FFmpeg/libass.
+const FONT_DEJAVU_REGULAR: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
+const FONT_DEJAVU_BOLD: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf");
+const FONT_DEJAVU_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Oblique.ttf");
+const FONT_DEJAVU_BOLD_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-BoldOblique.ttf");
+
 static BLANK_SPEAKER_LT_DATA_URI: LazyLock<String> = LazyLock::new(|| {
     format!(
         "data:image/png;base64,{}",
@@ -29,12 +36,42 @@ static BLANK_CALLOUT_BANNER_DATA_URI: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Cached system font database — avoids ~10s font reload on every PNG render!
+// Cached system + embedded font database — avoids ~10s font reload on every PNG render!
 static FONT_DB: LazyLock<fontdb::Database> = LazyLock::new(|| {
     let mut db = fontdb::Database::new();
+    db.load_font_data(FONT_DEJAVU_REGULAR.to_vec());
+    db.load_font_data(FONT_DEJAVU_BOLD.to_vec());
+    db.load_font_data(FONT_DEJAVU_OBLIQUE.to_vec());
+    db.load_font_data(FONT_DEJAVU_BOLD_OBLIQUE.to_vec());
     db.load_system_fonts();
     db
 });
+
+/// Materializes the embedded DejaVu Sans font files into the writable fonts cache directory once,
+/// returning the folder path so FFmpeg's `ass=filename='...':fontsdir='...'` always finds them
+/// even on fresh Windows machines without DejaVu Sans installed.
+pub fn ensure_bundled_fonts_dir() -> Option<PathBuf> {
+    let dir = crate::paths::fonts_cache_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let files: [(&str, &[u8]); 4] = [
+        ("DejaVuSans.ttf", FONT_DEJAVU_REGULAR),
+        ("DejaVuSans-Bold.ttf", FONT_DEJAVU_BOLD),
+        ("DejaVuSans-Oblique.ttf", FONT_DEJAVU_OBLIQUE),
+        ("DejaVuSans-BoldOblique.ttf", FONT_DEJAVU_BOLD_OBLIQUE),
+    ];
+    for (name, bytes) in files {
+        let p = dir.join(name);
+        let needs_write = fs::metadata(&p)
+            .map(|m| m.len() != bytes.len() as u64)
+            .unwrap_or(true);
+        if needs_write && fs::write(&p, bytes).is_err() {
+            return None;
+        }
+    }
+    Some(dir)
+}
 
 /// Returns deduplicated system font family names actually installed on this machine,
 /// placing clean, broadcast-friendly defaults first so any selected font renders identically

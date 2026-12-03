@@ -49,6 +49,12 @@
   let isRenderOpen = false;
   let isSettingsOpen = false;
   let isLoading = true;
+  let dismissKeyBanner = false;
+
+  $: missingKeys = Boolean(
+    appSettings &&
+      (!appSettings.gemini_api_key?.trim() || !appSettings.groq_api_key?.trim())
+  );
 
   onMount(async () => {
     try {
@@ -317,6 +323,29 @@
     {#if systemHealth && (!systemHealth.ffmpeg_available || !systemHealth.ffprobe_available)}
       <div class="health-warning-banner">
         ⚠️ <strong>FFmpeg / FFprobe not found</strong> — Auto-transcription, waveform extraction, and MP4 rendering require FFmpeg. On Windows run <code>winget install Gyan.FFmpeg</code> or install the bundled release installer.
+      </div>
+    {/if}
+
+    {#if missingKeys && !dismissKeyBanner}
+      <div class="setup-onboarding-banner">
+        <span>
+          🔑 <strong>First-Time Setup:</strong>
+          {#if !appSettings?.groq_api_key?.trim() && !appSettings?.gemini_api_key?.trim()}
+            Add your free <strong>Groq</strong> (auto-transcription) and <strong>Gemini</strong> (editorial AI &amp; Shorts) API keys in Studio Settings.
+          {:else if !appSettings?.groq_api_key?.trim()}
+            Add your free <strong>Groq API key</strong> in Studio Settings to enable automatic Whisper transcription.
+          {:else}
+            Add your free <strong>Gemini API key</strong> in Studio Settings to enable semantic cuts, callouts, YouTube SEO &amp; Shorts detection.
+          {/if}
+        </span>
+        <div class="setup-banner-actions">
+          <button type="button" class="btn-setup-open" on:click={() => (isSettingsOpen = true)}>
+            ⚙️ Open Studio Settings
+          </button>
+          <button type="button" class="btn-setup-dismiss" on:click={() => (dismissKeyBanner = true)} title="Dismiss for this session">
+            ✕
+          </button>
+        </div>
       </div>
     {/if}
 
@@ -830,8 +859,59 @@
     color: #fde68a;
     border-radius: var(--radius-md);
     padding: 0.7rem 1rem;
+    margin-bottom: 0.75rem;
     font-size: 0.82rem;
     line-height: 1.45;
+  }
+
+  .setup-onboarding-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    background: rgba(99, 102, 241, 0.12);
+    border: 1px solid rgba(99, 102, 241, 0.35);
+    color: #e0e7ff;
+    border-radius: var(--radius-md);
+    padding: 0.65rem 1rem;
+    margin-bottom: 0.75rem;
+    font-size: 0.81rem;
+    line-height: 1.45;
+  }
+
+  .setup-banner-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .btn-setup-open {
+    background: var(--accent-primary);
+    color: #fff;
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 0.35rem 0.75rem;
+    font-size: 0.76rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .btn-setup-open:hover {
+    background: var(--accent-primary-hover);
+  }
+
+  .btn-setup-dismiss {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 0.85rem;
+    padding: 0.2rem 0.35rem;
+  }
+
+  .btn-setup-dismiss:hover {
+    color: var(--text-primary);
   }
 
   .health-warning-banner code {

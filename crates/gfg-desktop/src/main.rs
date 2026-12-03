@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use tauri::Manager;
+
 mod commands;
 mod stream;
 
@@ -12,6 +14,25 @@ fn main() {
     });
 
     tauri::Builder::default()
+        .setup(|app| {
+            // Register bundled resources dir so packaged ffmpeg/ffprobe are always discovered
+            if let Ok(res_dir) = app.path().resource_dir() {
+                gfg_core::media::set_bundled_resource_dir(res_dir);
+            }
+            // When running as an installed binary (outside the dev repo), pin mutable state
+            // to the OS-standard writable app data directory instead of read-only Program Files / /usr/bin.
+            if !gfg_core::paths::is_dev_workspace() {
+                if let Ok(data_dir) = app.path().app_data_dir() {
+                    gfg_core::paths::set_app_data_root(data_dir);
+                }
+            }
+            let _ = gfg_core::paths::ensure_app_dirs_exist();
+            let env_in_data = gfg_core::paths::app_data_root().join(".env");
+            if env_in_data.is_file() {
+                let _ = dotenvy::from_path(env_in_data);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_session,
             commands::toggle_cut,
