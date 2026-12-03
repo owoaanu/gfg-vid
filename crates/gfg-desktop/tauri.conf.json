@@ -28,7 +28,7 @@
     "active": true,
     "targets": "all",
     "publisher": "God-First Generation",
-    "category": "AudioVideo",
+    "category": "Video",
     "shortDescription": "All-in-one AI webinar post-production, finishing, and branded short-form video studio.",
     "longDescription": "GFG Video Pipeline Studio automates webinar transcription (Groq Whisper), acoustic and semantic cut detection (Gemini), all-in-one episode mastering with intros, thumbnails, lower-thirds, callouts, outros, and background music, plus 9:16 branded Short-Form video production with proofread captions.",
     "icon": [

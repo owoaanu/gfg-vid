@@ -25,6 +25,9 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
       - name: Download & bundle static FFmpeg + FFprobe for Windows
         shell: pwsh
         run: |
@@ -87,6 +90,9 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
 
       - name: Download & bundle static FFmpeg + FFprobe for Linux
         run: |
